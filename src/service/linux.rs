@@ -53,5 +53,10 @@ pub fn run_as_service() -> Result<()> {
     let startup = Startup::from_run_args(&start_args, LaunchMode::Service)?;
     bootstrap::log_service_banner(startup.args());
 
-    startup.run(Shutdown::Signals)
+    // 与 Windows 服务对称：无论 drain 是否报错都先记一条停止横幅，再原样传播错误。
+    // 少了这一句，`bootstrap::log_service_stopped` 在 Linux 上就是死代码
+    // （clippy `-D dead-code` 会直接判 CI 失败）。
+    let result = startup.run(Shutdown::Signals);
+    bootstrap::log_service_stopped();
+    result
 }

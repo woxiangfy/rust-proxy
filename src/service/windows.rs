@@ -5,11 +5,16 @@
 //! 下参与编译。
 //!
 //! 服务生命周期：`StartPending` → `Running` → `StopPending` → `Stopped`。
-//! 收到 `Stop` / `Shutdown` 控制信号时通过 oneshot 通知 [`server::run_server`]
+//! 收到 `Stop` / `Shutdown` 控制信号时通过 oneshot 通知 [`crate::server::run_server`]
 //! 进入优雅关停，随后才把状态置为 `Stopped`，避免 SCM 认为服务"卡死"。
+//!
+//! 装配（解析参数、日志、运行时）走 [`crate::app::Startup`]，本模块只剩 Windows
+//! 独有的 SCM 状态机与控制处理器。`run_server` 的失败**必须传播**并以非零退出码
+//! 写回 SCM：吞掉它会让"端口绑定失败"看起来像一次正常停止，配置的
+//! `RestartPolicy`（on-failure）也就永远不会触发。
 
 use anyhow::{Context, Result};
-use log::{error, info};
+use log::error;
 use service_manager::{ServiceInstallCtx, ServiceManager};
 use std::ffi::OsString;
 use std::sync::Mutex;
@@ -20,13 +25,11 @@ use windows_service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
         ServiceType,
     },
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
 };
 
-use crate::config::Args;
-use crate::support::logging;
-use crate::server;
+use crate::app::{bootstrap, LaunchMode, Shutdown, Startup};
 
 use super::{parse_service_args, DEFAULT_SERVICE_DESCRIPTION};
 
@@ -79,93 +82,98 @@ fn service_main(_arguments: Vec<OsString>) {
     }
 }
 
+/// 上报一次服务状态
+///
+/// 六个字段里有四个在所有迁移中取值固定，抽出来避免每个状态各写一遍
+/// （历史上 `StartPending` 与 `Running` 的 `controls_accepted` 就曾不一致）。
+fn report_status(
+    handle: &ServiceStatusHandle,
+    state: ServiceState,
+    accepted: ServiceControlAccept,
+    exit_code: ServiceExitCode,
+    wait_hint: std::time::Duration,
+) -> windows_service::Result<()> {
+    handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accepted,
+        exit_code,
+        checkpoint: 0,
+        wait_hint,
+        process_id: None,
+    })
+}
+
 fn run_service() -> Result<()> {
+    // ── 装配：解析参数 → 装日志 → 启动横幅（与 Unix 服务共用一份实现）──
     let start_args = parse_service_args()?;
-    let args = Args::from_run_args(&start_args)?;
+    let startup = Startup::from_run_args(&start_args, LaunchMode::Service)?;
+    bootstrap::log_service_banner(startup.args());
 
-    // 服务模式下没有终端，日志必须落文件；未配置时放在可执行文件旁边
-    let log_file = args.log_file.clone().unwrap_or_else(|| {
-        let mut path = std::env::current_exe().unwrap();
-        path.set_file_name("proxy.log");
-        path
-    });
-
-    logging::setup_logging(&Some(log_file.clone()), &args.log_level)
-        .context("Failed to setup logging")?;
-
-    info!("Rust Proxy Service starting...");
-
+    // ── SCM 状态机：StartPending → Running ──
     let status_handle = service_control_handler::register(SERVICE_NAME, handle_control)
         .context("Failed to register service control handler")?;
+    let accept_stop = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN;
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::StartPending,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: std::time::Duration::from_secs(2),
-        process_id: None,
-    })?;
+    report_status(
+        &status_handle,
+        ServiceState::StartPending,
+        accept_stop,
+        ServiceExitCode::Win32(0),
+        std::time::Duration::from_secs(2),
+    )?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     // 锁 poison 容错：服务生命周期的锁，panic 后继续使用内部状态
-    let mut guard = SHUTDOWN_TX.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(shutdown_tx);
-    drop(guard);
+    {
+        let mut guard = SHUTDOWN_TX.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(shutdown_tx);
+    }
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: std::time::Duration::default(),
-        process_id: None,
-    })?;
+    report_status(
+        &status_handle,
+        ServiceState::Running,
+        accept_stop,
+        ServiceExitCode::Win32(0),
+        std::time::Duration::default(),
+    )?;
 
-    let runtime = if args.multi_thread {
-        tokio::runtime::Runtime::new().context("Failed to create multi-thread Tokio runtime")?
+    // ── 跑服务器（阻塞到关停；错误不吞）──
+    let result = startup.run(Shutdown::Channel(shutdown_rx));
+    if let Err(e) = &result {
+        error!("Server error: {}", e);
+    }
+
+    // ── StopPending → Stopped：退出码反映真实结果 ──
+    let exit_code = if result.is_ok() {
+        ServiceExitCode::Win32(0)
     } else {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("Failed to create single-thread Tokio runtime")?
+        ServiceExitCode::Win32(1)
     };
-    runtime.block_on(async {
-        if let Err(e) = server::run_server(&args, Some(shutdown_rx)).await {
-            error!("Server error: {}", e);
-        }
-    });
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::StopPending,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: std::time::Duration::from_secs(2),
-        process_id: None,
-    })?;
+    report_status(
+        &status_handle,
+        ServiceState::StopPending,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+        std::time::Duration::from_secs(2),
+    )?;
+    report_status(
+        &status_handle,
+        ServiceState::Stopped,
+        ServiceControlAccept::empty(),
+        exit_code,
+        std::time::Duration::default(),
+    )?;
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: std::time::Duration::default(),
-        process_id: None,
-    })?;
-
-    info!("Rust Proxy Service stopped");
-    Ok(())
+    bootstrap::log_service_stopped();
+    result
 }
 
 fn handle_control(control: ServiceControl) -> ServiceControlHandlerResult {
     match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            info!(
+            log::info!(
                 "Received {} control signal",
                 if control == ServiceControl::Stop {
                     "stop"

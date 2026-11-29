@@ -252,7 +252,10 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 | --- | --- |
 | `lib.rs` / `main.rs` | 库入口（分层导出、保留少数旧路径别名）/ 薄壳二进制 |
 | `app.rs` / `app/bootstrap.rs` | 进程编排：子命令分派 / 唯一的启动装配（解析 → 日志 → Tokio 运行时 → `run_server`）、前台关停信号 |
-| `server.rs` | 监听管理、连接分发（`ConnContext`）、优雅关闭（装配入口） |
+| `server/mod.rs` | 三个启动入口：`run_server` / `run_server_with_listener` / `run_server_with_self_signed_tls` |
+| `server/startup.rs` | TLS 证书来源（用户证书 / 自签回退）、端口绑定、启动横幅 |
+| `server/conn.rs` | 连接期参数 `ConnContext`、PROXY 解析、TLS 握手与分派 |
+| `server/accept.rs` | accept 主循环、并发上限、优雅关闭与任务回收 |
 | `config/mod.rs` / `config/schema.rs` / `config/tests.rs` | 配置加载、运行时派生与校验 / 声明层字段表（统一生成 CLI、TOML、服务参数）/ 配置层单测 |
 | `protocol/proxy.rs` | 对外兼容门面：仅 re-export `handle_client` / `handle_client_with_addr`（crate 内部直接引用 `dispatch`） |
 | `protocol/dispatch.rs` | 请求编排：读头 → 分类（同时解析出转发目标，全链路只解析一次）→ 认证 → 分流 |

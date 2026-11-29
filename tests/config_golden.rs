@@ -511,6 +511,38 @@ fn test_golden_help_verbatim() {
     assert_golden("help.txt", &out);
 }
 
+/// help 是终端输出，不是 Markdown：`[`x`]` 这类 intra-doc 链接语法会原样显示成
+/// 一对方括号（clap 不解析，rustdoc 也不管）。
+///
+/// 单独成一条而不是靠 `help.txt` 比对：`UPDATE_GOLDEN=1` 会把这类噪音一并写进
+/// 基线，巨型字符串 diff 里根本看不出来。这条断言给的是准确的行与原文。
+#[test]
+fn test_help_has_no_markdown_link_syntax() {
+    let cases: &[(&str, &[&str])] = &[
+        ("top", &["rust-proxy", "--help"]),
+        ("start", &["rust-proxy", "start", "--help"]),
+        ("server", &["rust-proxy", "server", "--help"]),
+        ("server install", &["rust-proxy", "server", "install", "--help"]),
+        ("test", &["rust-proxy", "test", "--help"]),
+    ];
+
+    let mut offenders = Vec::new();
+    for &(name, argv) in cases {
+        for line in help_of(argv).lines() {
+            if line.contains("[`") {
+                offenders.push(format!("  [{}] {}", name, line.trim()));
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "help 文本里出现 Markdown 链接语法，终端会原样显示方括号：\n{}\n\
+         改法：把 [`x`] 写成 `x`（rustdoc 仍按代码渲染，终端也不再有多余方括号）。",
+        offenders.join("\n")
+    );
+}
+
 // ─────────────────────────── 4. 未知键失败 ───────────────────────────
 
 #[test]

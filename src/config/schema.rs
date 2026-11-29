@@ -161,9 +161,11 @@ macro_rules! config_schema {
 // ─────────────────────────── 字段表（唯一真源） ───────────────────────────
 
 config_schema! {
+    // `server_doc` 同时是 rustdoc 与 clap 的 `long_about`：终端不解析 Markdown
+    // 链接，写 [`Config`] 会在 `--help` 里原样露出方括号，所以统一用代码字体 + 纯名字。
     server_doc = r#"命令行支持的配置子集（CLI 适配层）
 
-这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML）
+这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 `Config`（TOML）
 为准，CLI 值最终由 `Config::apply_cli` 覆盖进配置。"#,
     config_doc = r#"完整的配置模型（唯一真源，来自 TOML）
 

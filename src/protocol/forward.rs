@@ -6,11 +6,14 @@
 //! 而任何一次漂移都是请求走私或内容解码错误的入口。
 //!
 //! 本模块只做纯函数，不建立连接、不读写 socket；调用方负责 400/502 等响应。
+//!
+//! **请求行只在 [`crate::protocol::dispatch`] 解析一次**：那里判定"是不是代理请求"
+//! 需要 `url::Url`，转发时又需要 host/port/origin-form。若两边各解析一次，就会
+//! 出现"分类放行的形态，转发却不认"的分歧——这类分歧在代理里就是走私面。
+//! 因此本模块只提供 [`ForwardTarget::from_url`]，输入是已经验证过的 `Url`。
 
 use crate::protocol::http_util::{authority_of, connection_named_headers, is_hop_by_hop};
 use crate::support::net::strip_brackets;
-use log::error;
-use std::net::SocketAddr;
 
 /// 一次转发的目标信息（由请求行 + 绝对 URL 解析得出）
 ///
@@ -34,46 +37,6 @@ pub(super) struct ForwardTarget<'a> {
 }
 
 impl<'a> ForwardTarget<'a> {
-    /// 从请求头解析转发目标；格式非法时返回 `None`（调用方保持"静默丢弃"语义）
-    pub(super) fn parse(head_str: &'a str, client_addr: SocketAddr) -> Option<Self> {
-        let request_line = head_str.lines().next()?;
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next()?;
-        let url = parts.next()?;
-
-        let parsed = match url::Url::parse(url) {
-            Ok(u) => u,
-            Err(e) => {
-                error!("Failed to parse URL '{}' from {}: {}", url, client_addr, e);
-                return None;
-            }
-        };
-
-        let host = match parsed.host_str() {
-            Some(h) => h,
-            None => {
-                error!("No host in URL '{}' from {}", url, client_addr);
-                return None;
-            }
-        };
-
-        // 端口按 scheme 取已知默认值：https 绝对 URL 不能落到 80（历史实现写死 80）
-        let port = match parsed.port_or_known_default() {
-            Some(p) => p,
-            None => {
-                error!(
-                    "No known default port for scheme '{}' in URL '{}' from {}",
-                    parsed.scheme(),
-                    url,
-                    client_addr
-                );
-                return None;
-            }
-        };
-
-        Some(Self::assemble(method, url, &parsed, host, port))
-    }
-
     /// 从已解析的 URL 构造（路径前缀直连在完成 scheme/host 校验后调用）
     pub(super) fn from_url(method: &'a str, raw_url: &'a str, parsed: &url::Url) -> Option<Self> {
         let host = parsed.host_str()?;
@@ -266,14 +229,20 @@ impl UpstreamHead {
 mod tests {
     use super::*;
 
-    fn addr() -> SocketAddr {
-        "127.0.0.1:12345".parse().unwrap()
+    /// 从请求头前两段直接构造目标，模拟 `dispatch` 的唯一一次解析
+    fn target_of(head: &str) -> ForwardTarget<'_> {
+        let line = head.lines().next().expect("request line");
+        let mut parts = line.split_whitespace();
+        let method = parts.next().expect("method");
+        let url = parts.next().expect("absolute-form url");
+        let parsed = url::Url::parse(url).expect("absolute URL must parse");
+        ForwardTarget::from_url(method, url, &parsed).expect("scheme must have a known port")
     }
 
     #[test]
     fn test_forward_target_splits_ipv6_authority_and_connect_host() {
         let head = "GET http://[::1]:8080/p HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
-        let t = ForwardTarget::parse(head, addr()).unwrap();
+        let t = target_of(head);
         assert_eq!(t.authority, "[::1]:8080", "Host 头必须保留方括号");
         assert_eq!(t.connect_host, "::1", "socket/DNS 层必须去掉方括号");
         assert_eq!(t.port, 8080);
@@ -286,7 +255,7 @@ mod tests {
                     Host: example.com\r\n\
                     broken-line\r\n\
                     X-Keep: ok\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(
             !up.bytes.contains("broken-line"),
@@ -299,7 +268,7 @@ mod tests {
     #[test]
     fn test_upstream_head_preserves_multi_coding_transfer_encoding() {
         let head = "POST http://h/p HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(up.chunked, "chunked token 必须被识别");
         assert_eq!(up.content_length, None);
@@ -314,7 +283,7 @@ mod tests {
     #[test]
     fn test_upstream_head_drop_header_removes_credentials() {
         let head = "GET http://h/p HTTP/1.1\r\nAuthorization: Bearer secret\r\nX-Keep: ok\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build_filtered(&target, head, Some("Authorization")).unwrap();
         assert!(!up.bytes.contains("secret"), "认证头不得上游化：{}", up.bytes);
         assert!(up.bytes.contains("X-Keep: ok\r\n"));
@@ -331,7 +300,7 @@ mod tests {
 Host: example.com
 
 ";
-        let t = ForwardTarget::parse(head, addr()).expect("absolute URL must parse");
+        let t = target_of(head);
         assert_eq!(t.method, "GET");
         assert_eq!(t.connect_host, "example.com");
         assert_eq!(t.port, 80, "缺省端口应为 80");
@@ -344,7 +313,7 @@ Host: example.com
         let head = "POST http://127.0.0.1:8080/p HTTP/1.1
 
 ";
-        let t = ForwardTarget::parse(head, addr()).expect("parse");
+        let t = target_of(head);
         assert_eq!(t.port, 8080);
         assert_eq!(t.connect_host, "127.0.0.1");
         assert_eq!(t.origin_form, "/p");
@@ -356,17 +325,17 @@ Host: example.com
         // 拒绝 https absolute-form（见 `protocol::classic` 的
         // `handle_http_request_generic` 与 400 用例）
         let head = "GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let t = ForwardTarget::parse(head, addr()).expect("https absolute URL must parse");
+        let t = target_of(head);
         assert_eq!(t.scheme, "https");
         assert_eq!(t.port, 443);
     }
 
     #[test]
-    fn test_forward_target_rejects_non_absolute_target() {
-        // 相对 URL（非代理请求）与残缺请求行都必须返回 None，由上层走 404 反扫描
-        assert!(ForwardTarget::parse("GET / HTTP/1.1\r\n\r\n", addr()).is_none());
-        assert!(ForwardTarget::parse("GARBAGE\r\n\r\n", addr()).is_none());
-        assert!(ForwardTarget::parse("", addr()).is_none());
+    fn test_forward_target_rejects_url_without_host() {
+        // 无 host 的 URL 在这里就拒绝；「相对路径 / 非 http(s) 一律 404」的判定在
+        // `dispatch::classify_proxy_request`（见那边的扫描用例）
+        let u = url::Url::parse("mailto:a@b.com").unwrap();
+        assert!(ForwardTarget::from_url("GET", "mailto:a@b.com", &u).is_none());
     }
 
     // ─── 上游请求头构造（含逐跳头与凭据过滤） ───
@@ -379,7 +348,7 @@ Host: example.com
                     Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
                     Connection: keep-alive\r\n\
                     User-Agent: test\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         assert!(up.bytes.starts_with("GET /x HTTP/1.1\r\n"), "请求行应改写为 origin-form");
@@ -405,7 +374,7 @@ Host: example.com
     fn test_upstream_head_rewrites_host_from_absolute_url() {
         // 客户端 Host 与 URL 不一致（如把代理地址写进 Host）：一律以 URL 为准
         let head = "GET http://example.com:8080/p HTTP/1.1\r\nHost: 10.0.0.1:3128\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         assert!(up.bytes.contains("Host: example.com:8080\r\n"), "显式端口必须保留");
@@ -416,7 +385,7 @@ Host: example.com
     fn test_upstream_head_inserts_host_when_client_omits_it() {
         // HTTP/1.1 上游要求 Host；客户端漏发时由代理补写，否则上游直接 400
         let head = "GET http://example.com/p HTTP/1.1\r\nAccept: */*\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         assert!(up.bytes.contains("Host: example.com\r\n"), "缺失 Host 必须补写");
@@ -426,7 +395,7 @@ Host: example.com
     #[test]
     fn test_upstream_head_host_brackets_ipv6() {
         let head = "GET http://[::1]:8080/p HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(up.bytes.contains("Host: [::1]:8080\r\n"), "IPv6 authority 必须带方括号");
     }
@@ -439,7 +408,7 @@ Host: example.com
                     Connection: close, X-Hop\r\n\
                     X-Hop: secret\r\n\
                     X-Keep: ok\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         let lower = up.bytes.to_ascii_lowercase();
@@ -460,14 +429,14 @@ Host: example.com
     fn test_upstream_head_records_framing() {
         // Content-Length
         let head = "POST http://h/p HTTP/1.1\r\nContent-Length: 12\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert_eq!(up.content_length, Some(12));
         assert!(!up.chunked);
 
         // Transfer-Encoding: chunked（保留原头，同时置位）
         let head = "POST http://h/p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(up.chunked);
         assert_eq!(up.content_length, None);
@@ -478,7 +447,7 @@ Host: example.com
     fn test_upstream_head_does_not_match_header_substrings() {
         // 头名必须精确匹配：X-Forwarded-For 不能被当作 connection 类头处理
         let head = "GET http://h/p HTTP/1.1\r\nX-Connection-Info: keep\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(up.bytes.contains("X-Connection-Info: keep\r\n"));
         assert!(!up.bytes.contains("Connection: close"), "不含 Connection 头时不应凭空追加");
@@ -491,7 +460,7 @@ Host: example.com
         let head = "POST http://h/p HTTP/1.1\r\n\
                     Content-Length: 4\r\n\
                     Expect: 100-continue\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(up.expect_continue, "必须置位，供调用方回 100 Continue");
         assert!(
@@ -505,7 +474,7 @@ Host: example.com
     fn test_upstream_head_does_not_flag_expect_without_continue() {
         // 其它 Expect 值无从满足，同样丢弃，但不应误触发 100 Continue
         let head = "POST http://h/p HTTP/1.1\r\nExpect: 42-continue\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         assert!(!up.expect_continue);
         assert!(!up.bytes.to_ascii_lowercase().contains("expect:"));
@@ -520,7 +489,7 @@ Host: example.com
                     Host: h\r\n\
                     Content-Length: 5\r\n\
                     Transfer-Encoding: chunked\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         assert!(up.chunked);
@@ -542,14 +511,14 @@ Host: example.com
     fn test_upstream_head_rejects_conflicting_content_length() {
         // 多个不一致的 CL：代理与上游对 body 边界的理解必然不同 → 拒绝而不是挑一个
         let head = "POST http://h/p HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         assert!(UpstreamHead::build(&target, head).is_none());
     }
 
     #[test]
     fn test_upstream_head_rejects_non_numeric_content_length() {
         let head = "POST http://h/p HTTP/1.1\r\nContent-Length: 5x\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         assert!(UpstreamHead::build(&target, head).is_none());
     }
 
@@ -557,7 +526,7 @@ Host: example.com
     fn test_upstream_head_collapses_duplicate_content_length() {
         // 重复但一致：合并成一条，不给上游留多值歧义
         let head = "POST http://h/p HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
 
         assert_eq!(up.content_length, Some(5));
@@ -579,7 +548,7 @@ Host: example.com
                     Upgrade: websocket\r\n\
                     Proxy-Authenticate: Basic\r\n\
                     Accept: */*\r\n\r\n";
-        let target = ForwardTarget::parse(head, addr()).unwrap();
+        let target = target_of(head);
         let up = UpstreamHead::build(&target, head).unwrap();
         let lower = up.bytes.to_ascii_lowercase();
         for hop in ["keep-alive:", "te:", "trailer:", "upgrade:", "proxy-authenticate:"] {

@@ -5,8 +5,9 @@
 
 use crate::config::AuthUser;
 use crate::protocol::auth::{check_path_auth, check_proxy_auth, send_auth_required, send_path_auth_required};
-use crate::protocol::classic::handle_http_request_generic;
+use crate::protocol::classic::{handle_http_request_generic, ClassicRequest};
 use crate::protocol::connect::handle_connect_generic;
+use crate::protocol::forward::ForwardTarget;
 use crate::protocol::http_response::{send_404_not_found, send_head_too_large};
 use crate::protocol::http_util::{head_end_offset, MAX_HEAD_BYTES};
 use crate::protocol::path_proxy::{
@@ -190,16 +191,15 @@ async fn handle_client_generic<S>(
     // 合法代理请求仅两种：
     //   1. CONNECT host:port HTTP/x.x          （HTTPS 隧道）
     //   2. METHOD http://host/... HTTP/x.x      （HTTP 代理绝对 URL）
-    let kind = classify_proxy_request(method, url);
-    match kind {
-        ProxyRequestKind::Invalid => {
-            // 不是代理请求（如 GET /、GET /admin、格式非法）→ 伪装成普通网站的 404
-            debug!("Non-proxy request from {} ({} {}): returning 404", client_addr, method, url);
-            send_404_not_found(&mut client, timeout_duration).await;
-            return;
-        }
-        ProxyRequestKind::Connect => {} // 继续流程
-        ProxyRequestKind::HttpAbsolute => {} // 继续流程
+    // 分类即解析：`url::Url` 只在这里构造一次，转发阶段直接复用同一个
+    // `ForwardTarget`。两份解析器最容易出现的分歧是"分类放行、转发不认"，
+    // 而这条分歧正是请求走私面的来源。
+    let classified = classify_proxy_request(method, url);
+    if classified.is_invalid() {
+        // 不是代理请求（如 GET /、GET /admin、格式非法）→ 伪装成普通网站的 404
+        debug!("Non-proxy request from {} ({} {}): returning 404", client_addr, method, url);
+        send_404_not_found(&mut client, timeout_duration).await;
+        return;
     }
 
     // 第二步：认证校验。配置了 [[auth]] 时才校验。
@@ -212,21 +212,74 @@ async fn handle_client_generic<S>(
         }
     }
 
-    // Handle CONNECT method (HTTPS tunneling)
-    if method == "CONNECT" {
-        // 请求头之后的字节是隧道协议数据（如 TLS ClientHello），必须保留并交给隧道
-        let leftover = &data[head_end..];
-        handle_connect_generic(client, url, client_addr, timeout_duration, leftover).await;
-        return;
+    match classified {
+        // CONNECT 隧道：请求头之后的字节是隧道协议数据（如 TLS ClientHello），
+        // 必须保留并交给隧道
+        Classified::Connect => {
+            let leftover = &data[head_end..];
+            handle_connect_generic(client, url, client_addr, timeout_duration, leftover).await;
+        }
+        // 经典转发：已解析好的目标 + 已读入的 body 前缀
+        Classified::Http(target) => {
+            handle_http_request_generic(
+                client,
+                ClassicRequest {
+                    head_str: &head_str,
+                    target,
+                    body: &data[head_end..],
+                },
+                client_addr,
+                timeout_duration,
+                buffer_pool,
+            )
+            .await;
+        }
+        // `is_invalid()` 已在上方拦掉，走到这里说明分类逻辑自相矛盾
+        Classified::Invalid => unreachable!("invalid request must return 404 before dispatch"),
     }
-
-    // Handle HTTP proxy request with buffer pool
-    handle_http_request_generic(client, data, head_end, client_addr, timeout_duration, buffer_pool).await;
 }
 
-/// 代理请求分类结果
+/// 代理请求分类结果：合法的两种请求各自携带后续需要的上下文
+///
+/// `Http` 直接带上已解析的 [`ForwardTarget`]，转发层因此不需要再解析一次请求行。
+/// 这与"分类"是同一个判断的两面：能判定它是代理请求的解析结果，正是转发所需的输入。
+enum Classified<'a> {
+    /// 合法的 HTTPS CONNECT 隧道请求（host:port 形式）
+    Connect,
+    /// 合法的 HTTP 代理请求（绝对 URL 形式；scheme 只可能是 http 或 https）
+    Http(ForwardTarget<'a>),
+    /// 非代理请求 / 格式非法 —— 应返回 404 反扫描
+    Invalid,
+}
+
+impl Classified<'_> {
+    /// 把分类结果压成可比较的标签，供断言使用
+    ///
+    /// 测试之所以断言标签而不是整个枚举，是因为 `ForwardTarget` 里的 host/port 由
+    /// 各自的用例覆盖；分类用例只关心"落到哪一类"。
+    #[cfg(test)]
+    fn kind(&self) -> ProxyRequestKind {
+        match self {
+            Classified::Connect => ProxyRequestKind::Connect,
+            Classified::Http(_) => ProxyRequestKind::HttpAbsolute,
+            Classified::Invalid => ProxyRequestKind::Invalid,
+        }
+    }
+
+    fn is_invalid(&self) -> bool {
+        matches!(self, Classified::Invalid)
+    }
+}
+
+/// 分类标签（仅测试使用）
+///
+/// 派生 `Debug + PartialEq` 是为了让测试能写 `assert_eq!`：
+/// `assert!(matches!(...))` 一旦漏掉 `assert!` 就退化成一条空语句，测试全绿但什么都没
+/// 校验（本模块曾经就是这样，9 个用例对分类逻辑零覆盖）。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyRequestKind {
-    /// 合法的 HTTP 代理请求（绝对 URL 形式），携带 scheme（应为 http/https）
+    /// 合法的 HTTP 代理请求（绝对 URL 形式；scheme 只可能是 http 或 https）
     HttpAbsolute,
     /// 合法的 HTTPS CONNECT 隧道请求（host:port 形式）
     Connect,
@@ -237,131 +290,141 @@ enum ProxyRequestKind {
 /// 分类请求：识别"合法代理请求"与"直连/扫描请求"。
 ///
 /// 返回 `Invalid` 时应直接返回 404，让扫描器无法识别这是代理端口。
-fn classify_proxy_request(method: &str, url: &str) -> ProxyRequestKind {
+fn classify_proxy_request<'a>(method: &'a str, url: &'a str) -> Classified<'a> {
     // 1) CONNECT: URL 必须是 host:port 形式，不含 "://"
     if method == "CONNECT" {
         // CONNECT 请求 URL 规范：hostname[:port]，不能是 URL
         if url.contains("://") {
-            return ProxyRequestKind::Invalid;
+            return Classified::Invalid;
         }
         // 允许有 port，也允许无 port（默认 443）。
         // 简单校验：至少有 host，且 host 不含空白、'/'、'?'、'#'（绝对 URL 特征）
         let has_banned = url.chars().any(|c| c == '/' || c == '?' || c == '#');
         if has_banned || url.is_empty() {
-            return ProxyRequestKind::Invalid;
+            return Classified::Invalid;
         }
-        return ProxyRequestKind::Connect;
+        return Classified::Connect;
     }
 
     // 2) 其他 METHOD：必须是 "http://..." 或 "https://..." 绝对 URL 形式
     //    代理规范：客户端对 GET/POST 等发的是完整绝对 URL（scheme://host/path）
     if url.starts_with("http://") || url.starts_with("https://") {
-        // 补充：必须能被 url 解析并含 host
-        match url::Url::parse(url) {
-            Ok(parsed) if parsed.host_str().is_some() => {
-                return ProxyRequestKind::HttpAbsolute;
-            }
-            _ => return ProxyRequestKind::Invalid,
+        // 补充一：scheme 与主机之间必须有 authority。不能只依赖 `Url::parse` 的成功：
+        // WHATWG 解析器会把 `http:///onlypath` 的空主机吃掉，把 `onlypath` 当成 host
+        // （等价于 `http://onlypath/`），于是一条扫描请求会被判成合法代理请求。
+        if authority_is_empty(url) {
+            return Classified::Invalid;
         }
+        // 补充二：必须能被 url 解析、含 host、且 scheme 有已知默认端口。
+        // `from_url` 一并给出 Host 头（authority）与 socket 连接用的 host。
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Classified::Invalid;
+        };
+        return match ForwardTarget::from_url(method, url, &parsed) {
+            Some(target) => Classified::Http(target),
+            None => Classified::Invalid,
+        };
     }
 
     // 3) 其余情况：相对路径（GET /、GET /admin）、其它 scheme（ftp://）等
-    ProxyRequestKind::Invalid
+    Classified::Invalid
+}
+
+/// `scheme://` 之后、路径/查询/片段之前的那一段是否为空
+///
+/// 只看原始字节，不看解析结果：`url` crate 会为 `http:///x` 补出 `host = "x"`，
+/// 用解析后的 host 判断"有没有主机"会把这类畸形请求放行。
+fn authority_is_empty(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return true;
+    };
+    rest.split(['/', '?', '#']).next().unwrap_or_default().is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kind(method: &str, url: &str) -> ProxyRequestKind {
+        classify_proxy_request(method, url).kind()
+    }
+
     // ─── classify_proxy_request 反扫描测试 ───
+    //
+    // 断言一律用 `assert_eq!`：这是安全面（决定"回 404 还是当真代理处理"），
+    // 断言必须能失败。`matches!(...)` 作为语句时结果被丢弃，用例会恒绿——
+    // 用它对 `classify_proxy_request` 做恒返回 `Invalid` 的变异测试也能全过。
 
     #[test]
-    fn test_classify_connect_valid_host_port() {
-        matches!(
-            classify_proxy_request("CONNECT", "example.com:443"),
-            ProxyRequestKind::Connect
-        );
-    }
-
-    #[test]
-    fn test_classify_connect_no_port() {
-        // CONNECT 允许无 port（parse_host_port 会补默认 443）
-        matches!(
-            classify_proxy_request("CONNECT", "example.com"),
-            ProxyRequestKind::Connect
-        );
-    }
-
-    #[test]
-    fn test_classify_connect_ipv4() {
-        matches!(
-            classify_proxy_request("CONNECT", "1.1.1.1:443"),
-            ProxyRequestKind::Connect
-        );
+    fn test_classify_connect_valid_targets() {
+        // 带端口 / 不带端口（parse_host_port 补默认 443）/ 裸 IPv4
+        for target in ["example.com:443", "example.com", "1.1.1.1:443"] {
+            assert_eq!(
+                kind("CONNECT", target),
+                ProxyRequestKind::Connect,
+                "CONNECT {target} 应判为合法代理请求"
+            );
+        }
     }
 
     #[test]
     fn test_classify_connect_rejects_url_form() {
-        // CONNECT 带 scheme → 非法
-        matches!(
-            classify_proxy_request("CONNECT", "https://example.com:443"),
-            ProxyRequestKind::Invalid
+        // CONNECT 的目标是 authority，不是 URL
+        assert_eq!(
+            kind("CONNECT", "https://example.com:443"),
+            ProxyRequestKind::Invalid,
+            "CONNECT 带 scheme 必须判为非法"
         );
-    }
-
-    #[test]
-    fn test_classify_connect_rejects_path_characters() {
-        // CONNECT 带路径 → 非法
-        matches!(
-            classify_proxy_request("CONNECT", "example.com/path"),
-            ProxyRequestKind::Invalid
+        assert_eq!(
+            kind("CONNECT", "example.com/path"),
+            ProxyRequestKind::Invalid,
+            "CONNECT 带路径必须判为非法"
         );
     }
 
     #[test]
     fn test_classify_http_absolute_valid() {
-        matches!(
-            classify_proxy_request("GET", "http://example.com/a/b"),
-            ProxyRequestKind::HttpAbsolute
-        );
+        for (method, url) in [
+            ("GET", "http://example.com/a/b"),
+            ("GET", "https://example.com/"),
+            ("POST", "http://api.example.com/upload"),
+            ("PATCH", "http://example.com:8080/x?y=1"),
+        ] {
+            assert_eq!(
+                kind(method, url),
+                ProxyRequestKind::HttpAbsolute,
+                "{method} {url} 应判为绝对 URL 代理请求"
+            );
+        }
     }
 
-    #[test]
-    fn test_classify_http_absolute_https_scheme() {
-        matches!(
-            classify_proxy_request("GET", "https://example.com/"),
-            ProxyRequestKind::HttpAbsolute
-        );
-    }
-
-    #[test]
-    fn test_classify_http_absolute_post() {
-        matches!(
-            classify_proxy_request("POST", "http://api.example.com/upload"),
-            ProxyRequestKind::HttpAbsolute
-        );
-    }
-
+    /// 扫描器落到代理端口时必须一律判 `Invalid`（外层回 404，不暴露代理特征）
+    ///
+    /// 表驱动：新增一个扫描形态只需加一行，且失败信息能直接指出是哪一行。
     #[test]
     fn test_classify_scan_requests_return_invalid() {
-        // 扫描器直接访问代理端口 → 应该得到 404
-        // 相对路径（直接浏览器访问代理端口）
-        matches!(classify_proxy_request("GET", "/"), ProxyRequestKind::Invalid);
-        matches!(classify_proxy_request("GET", "/index.html"), ProxyRequestKind::Invalid);
-        matches!(classify_proxy_request("GET", "/admin"), ProxyRequestKind::Invalid);
-        matches!(classify_proxy_request("HEAD", "/"), ProxyRequestKind::Invalid);
-        matches!(classify_proxy_request("POST", "/api/login"), ProxyRequestKind::Invalid);
-        matches!(classify_proxy_request("OPTIONS", "*"), ProxyRequestKind::Invalid);
-
-        // 无 host 的绝对 URL
-        matches!(
-            classify_proxy_request("GET", "http:///onlypath"),
-            ProxyRequestKind::Invalid
-        );
-
-        // 其他 scheme：ftp proxy，当前不支持
-        matches!(
-            classify_proxy_request("GET", "ftp://files.example.com/a"),
-            ProxyRequestKind::Invalid
-        );
+        let scan = [
+            // 相对路径：直接浏览器 / 探针访问代理端口
+            ("GET", "/"),
+            ("GET", "/index.html"),
+            ("GET", "/admin"),
+            ("HEAD", "/"),
+            ("POST", "/api/login"),
+            ("OPTIONS", "*"),
+            // 绝对 URL 但缺 host
+            ("GET", "http:///onlypath"),
+            ("GET", "https:///onlypath"),
+            // 非 http(s) 协议：当前不支持
+            ("GET", "ftp://files.example.com/a"),
+            // CONNECT 形态的扫描/误用
+            ("GET", "example.com:443"),
+        ];
+        for (method, url) in scan {
+            assert_eq!(
+                kind(method, url),
+                ProxyRequestKind::Invalid,
+                "{method} {url} 必须判为 Invalid（外层回 404），否则代理端口可被识别"
+            );
+        }
     }
 }

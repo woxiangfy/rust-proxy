@@ -33,5 +33,11 @@ jobs:
       - name: Cargo check
         run: cargo check --locked --all-targets
 
+      # clippy 与 test 是两条互补的门：clippy 抓"能编译但写法有味道"，
+      # test 抓行为。历史上的 P0 假绿（`matches!(...);` 丢弃结果）两条门都抓不到，
+      # 由 `tests/source_lints.rs` 兜住——它随 cargo test 一起跑。
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
       - name: Cargo test
         run: cargo test --locked --no-fail-fast

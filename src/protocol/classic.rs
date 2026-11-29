@@ -2,11 +2,13 @@
 //!
 //! 本模块只做编排，请求分类与入口在 [`crate::protocol::dispatch`]；
 //! 发送序列、请求体转发与响应拷贝循环是两条链路共用的原语，留在
-//! [`crate::protocol::relay`]。流水线四段，每段可独立阅读与测试：
-//! 1. [`ForwardTarget::parse`] —— 请求行 → 目标 host / port / origin-form
-//! 2. 连接上游（`connect_host` 统一处理 IPv4 / IPv6 / DNS）
-//! 3. [`UpstreamHead::build`] + 请求体转发 —— 建头、转发 body
-//! 4. [`relay_response`] —— 回传响应
+//! [`crate::protocol::relay`]。流水线三段，每段可独立阅读与测试：
+//! 1. 连接上游（`connect_host` 统一处理 IPv4 / IPv6 / DNS）
+//! 2. [`UpstreamHead::build`] + 请求体转发 —— 建头、转发 body
+//! 3. [`relay_response`] —— 回传响应
+//!
+//! 请求行 → 目标（host / port / origin-form）的解析不在这里：它和"这条请求算不算
+//! 代理请求"是同一个判断，已由分派层一次完成并作为 [`ClassicRequest::target`] 传入。
 
 use crate::protocol::forward::{ForwardTarget, UpstreamHead};
 use crate::protocol::http_response::send_error;
@@ -75,27 +77,38 @@ async fn relay_response<S>(
     );
 }
 
+/// 一次经典转发的输入（分派层已完成请求行解析与分类）
+///
+/// 三个字段的来源与用途分得很清：
+/// - `head_str`：请求头原文（逐跳头过滤、分帧头判定都基于它）
+/// - `target`：已解析的目标（Host 头、连接主机、origin-form）
+/// - `body`：已经读进缓冲区的 body 前缀（可能为空，也可能整条 body 都在里面）
+pub(super) struct ClassicRequest<'a> {
+    pub head_str: &'a str,
+    pub target: ForwardTarget<'a>,
+    pub body: &'a [u8],
+}
+
 /// 转发一次普通代理请求（认证已在调用前完成）
 ///
-/// 四段流水线，每段可独立阅读与测试：
-/// 1. [`ForwardTarget::parse`] —— 请求行 → 目标 host / port / origin-form
-/// 2. 连接上游（`connect_host` 统一处理 IPv4 / IPv6 / DNS）
-/// 3. [`UpstreamHead::build`] + 请求体转发 —— 建头、转发 body
-/// 4. [`relay_response`] —— 回传响应
+/// 三段流水线，每段可独立阅读与测试：
+/// 1. 连接上游（`connect_host` 统一处理 IPv4 / IPv6 / DNS）
+/// 2. [`UpstreamHead::build`] + 请求体转发 —— 建头、转发 body
+/// 3. [`relay_response`] —— 回传响应
 pub(super) async fn handle_http_request_generic<S>(
     mut client: S,
-    request_data: &[u8],
-    head_end: usize,
+    req: ClassicRequest<'_>,
     client_addr: SocketAddr,
     timeout_duration: Duration,
     buffer_pool: BufferPool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let head_str = String::from_utf8_lossy(&request_data[..head_end]);
-    let Some(target) = ForwardTarget::parse(&head_str, client_addr) else {
-        return;
-    };
+    let ClassicRequest {
+        head_str,
+        target,
+        body,
+    } = req;
 
     // 经典代理只服务明文 http。`https://` absolute-form 是客户端用错了协议：
     // 访问 https 站点必须先 CONNECT 建隧道、再在隧道内做 TLS，而不是把绝对 URL
@@ -117,7 +130,7 @@ pub(super) async fn handle_http_request_generic<S>(
 
     // 先校验分帧头再连上游：畸形请求不该消耗一条到目标的连接（也避免把
     // 走私试探真的打到目标上）。
-    let Some(head) = UpstreamHead::build(&target, &head_str) else {
+    let Some(head) = UpstreamHead::build(&target, head_str) else {
         warn!(
             "{} -> malformed framing headers (conflicting or non-numeric Content-Length)",
             client_addr
@@ -143,7 +156,7 @@ pub(super) async fn handle_http_request_generic<S>(
         &mut upstream,
         RequestBodyForward {
             head: &head,
-            buffered: &request_data[head_end..],
+            buffered: body,
             timeout: timeout_duration,
             buffer_pool: &buffer_pool,
             link: RelayLink::Classic,
@@ -183,12 +196,18 @@ mod tests {
     #[tokio::test]
     async fn test_https_absolute_form_is_rejected_with_400() {
         let (client, mut proxy_side) = tokio::io::duplex(4096);
-        let request = b"GET https://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let head_str = "GET https://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        // 与生产路径一致：URL 由分派层解析一次，这里复用它构造的目标
+        let parsed = url::Url::parse("https://example.com/x").unwrap();
+        let target = ForwardTarget::from_url("GET", "https://example.com/x", &parsed).unwrap();
 
         handle_http_request_generic(
             client,
-            request,
-            request.len(),
+            ClassicRequest {
+                head_str,
+                target,
+                body: &[],
+            },
             addr(),
             Duration::from_secs(1),
             BufferPool::new(),

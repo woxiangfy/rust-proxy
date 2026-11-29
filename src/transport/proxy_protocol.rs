@@ -23,7 +23,7 @@
 //! + 地址数据
 //! ```
 //!
-//! `Auto` 模式不匹配签名时返回 [`PpDetectResult::NotMatched`]，由上层回退为普通
+//! `Auto` 模式不匹配签名时返回 `PpDetectResult::NotMatched`，由上层回退为普通
 //! HTTP/TLS 处理——这是"同一端口既接受代理协议又接受直连流量"的关键。
 
 use std::net::SocketAddr;

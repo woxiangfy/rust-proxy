@@ -3,9 +3,9 @@
 //! 本模块只负责"如何得到并持续刷新一个可用的 [`TlsAcceptor`]"，不关心 accept 循环、
 //! 不关心连接从哪里来。`server` 侧只调用三个入口：
 //!
-//! - [`build_tls_reloader`]：用户提供 cert+key 时构造（支持热重载）
-//! - [`generate_self_signed_reloader`]：cert+key 缺失/加载失败时的自签回退（不参与热重载）
-//! - [`TlsReloader::current_acceptor`]：每次握手取最新 acceptor（热重载对其透明）
+//! - `build_tls_reloader`：用户提供 cert+key 时构造（支持热重载）
+//! - `generate_self_signed_reloader`：cert+key 缺失/加载失败时的自签回退（不参与热重载）
+//! - `TlsReloader::current_acceptor`：每次握手取最新 acceptor（热重载对其透明）
 //!
 //! 热重载策略：定时比较 cert/key 文件的 mtime，变化则重建 acceptor 并原子替换；
 //! 重建失败保留旧证书，服务不中断。

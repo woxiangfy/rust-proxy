@@ -4,7 +4,7 @@
 //! - 经典代理（客户端显式配置了代理）→ `407` + `Proxy-Authenticate`
 //! - 路径前缀直连（直接访问网址）→ `401` + `WWW-Authenticate`，浏览器才会弹登录框
 //!
-//! 凭据比较是等时的（[`constant_time_eq`]），避免通过响应时间推测用户名/密码前缀。
+//! 凭据比较是等时的（`constant_time_eq`），避免通过响应时间推测用户名/密码前缀。
 //!
 //! 本模块**不认识配置结构**：入参是协议层自有的 [`Credentials`]，由装配层
 //! （[`crate::server`]）从 `config::AuthUser` 转换而来。这样凭据来源将来换成
@@ -23,7 +23,7 @@ struct Credential {
 
 /// 可接受的代理凭据集合
 ///
-/// 只暴露"这对凭据是否被接受"这一个判断，比较过程等时（见 [`constant_time_eq`]）。
+/// 只暴露"这对凭据是否被接受"这一个判断，比较过程等时（见 `constant_time_eq`）。
 /// 构造发生在装配层，认证逻辑因此与凭据的存储形式解耦。
 pub struct Credentials {
     entries: Vec<Credential>,

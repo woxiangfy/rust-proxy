@@ -23,12 +23,12 @@
 //!    body 按 Content-Length / chunked 流式转发，不缓冲整个请求体。
 //! 4. 响应按原始字节流式转发（chunked / gzip 保持原样），仅在 3xx 时按需把 `Location`
 //!    重写为 `/<prefix>/<绝对URL>`，使重定向后的请求继续走本代理。
-//! 5. 上游建头与经典代理共用 [`crate::protocol::forward`]：畸形/冲突 `Content-Length`
+//! 5. 上游建头与经典代理共用 `crate::protocol::forward`：畸形/冲突 `Content-Length`
 //!    统一返回 400，`Transfer-Encoding` 整行原样转发（不折叠编码声明）。
 //!
-//! 文件布局：本文件保留配置、前缀匹配与请求编排；上游连接在 [`upstream`]，
+//! 文件布局：本文件保留配置、前缀匹配与请求编排；上游连接在 `upstream`，
 //! 请求发送与经典代理共用 `crate::protocol::relay::send_upstream_request`
-//! （写头 → 应答 100-continue → 转发请求体），响应头读取与重建在 [`response`]。
+//! （写头 → 应答 100-continue → 转发请求体），响应头读取与重建在 `response`。
 
 use crate::protocol::forward::{ForwardTarget, UpstreamHead};
 use crate::protocol::http_response::send_error;

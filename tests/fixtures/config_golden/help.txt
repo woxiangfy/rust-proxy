@@ -14,7 +14,7 @@ Options:
 ===== start =====
 命令行支持的配置子集（CLI 适配层）
 
-这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML） 为准，CLI 值最终由 [`Config::apply_cli`] 覆盖进配置。
+这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML） 为准，CLI 值最终由 `Config::apply_cli` 覆盖进配置。
 
 Usage: rust-proxy start [OPTIONS]
 
@@ -97,7 +97,7 @@ Options:
 ===== server_install =====
 命令行支持的配置子集（CLI 适配层）
 
-这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML） 为准，CLI 值最终由 [`Config::apply_cli`] 覆盖进配置。
+这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML） 为准，CLI 值最终由 `Config::apply_cli` 覆盖进配置。
 
 Usage: rust-proxy server install [OPTIONS]
 

@@ -9,9 +9,9 @@
 //!   2. 命令模式：`start` / `test` / `server` 子命令
 //!   3. 服务管理：`server install|uninstall|start|stop|restart|status`
 //!
-//! 启动装配（解析 → 日志 → 运行时 → `run_server`）只在 [`bootstrap`] 里实现一份，
+//! 启动装配（解析 → 日志 → 运行时 → `run_server`）只在 `bootstrap` 里实现一份，
 //! 本模块只做"选哪种形态"的分派；三条入口的平台差异收敛为
-//! [`bootstrap::LaunchMode`] 与 [`bootstrap::Shutdown`] 两个参数。
+//! `bootstrap::LaunchMode` 与 `bootstrap::Shutdown` 两个参数。
 
 pub(crate) mod bootstrap;
 

@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 ///
 /// - `insecure = false`：加载系统根证书并严格校验证书链与主机名；**一个根证书都
 ///   加载不到时直接报错**（环境不支持就终止，而不是静默降级为"不校验"）。
-/// - `insecure = true`：使用 [`InsecureVerifier`]，跳过链与主机名校验。
+/// - `insecure = true`：使用 `InsecureVerifier`，跳过主机名与证书链校验。
 pub fn build_client_config(insecure: bool) -> Result<Arc<ClientConfig>> {
     if insecure {
         let provider = default_crypto_provider();

@@ -12,7 +12,7 @@
 //! 而单点构造可以一次性保证形状，并用一个测试固定下来。
 //!
 //! 依赖方向：本模块只依赖 tokio 的 `AsyncWrite` 与写超时原语
-//! [`crate::support::net::write_all_with_timeout`]，不引用任何业务模块。
+//! `crate::support::net::write_all_with_timeout`，不引用任何业务模块。
 
 use std::time::Duration;
 use tokio::io::AsyncWrite;

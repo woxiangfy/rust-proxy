@@ -164,7 +164,7 @@ config_schema! {
     server_doc = r#"命令行支持的配置子集（CLI 适配层）
 
 这里只声明"命令行能修改哪些配置"，不是完整配置模型；完整模型以 [`Config`]（TOML）
-为准，CLI 值最终由 [`Config::apply_cli`] 覆盖进配置。"#,
+为准，CLI 值最终由 `Config::apply_cli` 覆盖进配置。"#,
     config_doc = r#"完整的配置模型（唯一真源，来自 TOML）
 
 字段全集以本结构为准；CLI 只是它的一个可选覆盖入口，不反向扩充字段。

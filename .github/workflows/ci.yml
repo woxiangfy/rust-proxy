@@ -41,3 +41,11 @@ jobs:
 
       - name: Cargo test
         run: cargo test --locked --no-fail-fast
+
+      # 文档链接同样会漂：模块可见性收窄（如 `mod x` → `pub(crate) mod x`）后，
+      # 公开文档里的 [`x`] 就变成指向私有项的断链，而 cargo check/test 都不看它。
+      # 从零告警起步，进门才有意义。
+      - name: Cargo doc
+        run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings

@@ -1,12 +1,12 @@
 //! 启动装配：把「命令行 → 运行时配置 → 日志 → Tokio 运行时 → `run_server`」收敛到一处
 //!
-//! 前台 `start`、Windows 服务、Unix 服务三条入口的装配顺序本应完全一致，只有
+//! 前台 `start`、Windows 服务、Linux 服务三条入口的装配顺序本应完全一致，只有
 //! **关停信号来源**与**日志落点**因平台而异。此前三份实现各写一遍，差异已经开始
 //! 漂移（Windows 把 `run_server` 的错误吞成"正常停止"，Unix 传播为失败退出），
 //! 因此这里只保留两处平台相关的决策：
 //!
 //! - [`LaunchMode`]：前台还是服务（决定日志是否必须落文件）
-//! - [`Shutdown`]：信号自监听 / 外部注入 / 不注册
+//! - [`Shutdown`]：自己监听信号 / 由服务管理器注入
 //!
 //! 其余步骤（解析、校验、建运行时、错误传播）只有一份实现。
 
@@ -28,13 +28,18 @@ pub enum LaunchMode {
 }
 
 /// 关停信号来源
+///
+/// 只有两种合法来源：一条路径都不许"不注册关停"——那等于让 SIGTERM 的默认动作
+/// 直接杀进程，`run_server` 的 drain 分支永远跑不到，配置里"等活跃连接处理完"
+/// 的承诺变成空话（Linux 服务模式曾因此丢过优雅关停）。
 pub enum Shutdown {
-    /// 自行监听 Ctrl+C / SIGTERM（前台 `start`）
+    /// 自行监听 SIGINT / SIGTERM
+    ///
+    /// 用于前台 `start` 与 Linux 服务模式：systemd 停止服务时发 SIGTERM，
+    /// 必须由进程自己接住，才能先进 drain 再退出。
     Signals,
     /// 由调用方注入：Windows 服务控制处理器收到 Stop / Shutdown 后发送
     Channel(oneshot::Receiver<()>),
-    /// 不注册：SIGTERM 的默认动作即可让进程退出（Unix `--run-as-service`）
-    None,
 }
 
 /// 装配完成后的启动上下文
@@ -80,12 +85,12 @@ impl Startup {
     /// 吞掉会让"端口绑定失败"在服务管理器看来是一次正常停止，重启策略失效。
     pub fn run(self, shutdown: Shutdown) -> Result<()> {
         let runtime = create_runtime(self.args.multi_thread)?;
+        // 两个分支都产出真实的接收端：没有"不注册"这一档（见 [`Shutdown`]）
         let shutdown_rx = match shutdown {
-            Shutdown::Signals => Some(spawn_shutdown_signal(&runtime)?),
-            Shutdown::Channel(rx) => Some(rx),
-            Shutdown::None => None,
+            Shutdown::Signals => spawn_shutdown_signal(&runtime)?,
+            Shutdown::Channel(rx) => rx,
         };
-        runtime.block_on(server::run_server(&self.args, shutdown_rx))
+        runtime.block_on(server::run_server(&self.args, Some(shutdown_rx)))
     }
 }
 
@@ -116,17 +121,18 @@ pub fn create_runtime(multi_thread: bool) -> Result<Runtime> {
     }
 }
 
-/// 监听前台运行时的操作系统关停信号，触发优雅关停
+/// 监听操作系统关停信号，触发优雅关停
 ///
-/// 前台 `start` 不依赖服务管理机制（Windows 服务 / systemd），因此需要自行监听：
-/// - Unix（Linux/macOS）：SIGINT（Ctrl+C）与 SIGTERM
-/// - Windows：Ctrl+C
+/// 前台 `start` 与 Linux 服务模式共用这一份实现：systemd 停止服务发的是 SIGTERM，
+/// 和 Ctrl+C 一样属于"可以等活跃连接处理完再退"的信号。
+/// - Linux：SIGINT（Ctrl+C）与 SIGTERM
+/// - Windows：Ctrl+C（服务模式走 SCM 控制处理器，见 `service::windows`）
 ///
 /// 返回的接收端交给 [`crate::server::run_server`] 的 `shutdown_rx`。
 fn spawn_shutdown_signal(runtime: &Runtime) -> Result<oneshot::Receiver<()>> {
     let (tx, rx) = oneshot::channel();
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigint = signal(SignalKind::interrupt()).context("无法注册 SIGINT 信号处理器")?;
@@ -140,7 +146,7 @@ fn spawn_shutdown_signal(runtime: &Runtime) -> Result<oneshot::Receiver<()>> {
         });
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         runtime.spawn(async move {
             // 注册失败仅影响优雅关停能力，不影响代理主流程本身，故忽略错误

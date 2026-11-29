@@ -1,8 +1,8 @@
 //! Windows 服务：SCM 安装与 `--run-as-service` 分派
 //!
 //! `windows_service` crate 的 API 是"注册控制处理器 + 阻塞在 dispatcher"的模型，
-//! 与 Unix 的"启动后等信号"完全不同，因此单独成文件；本模块只在 `cfg(windows)`
-//! 下参与编译。
+//! 与 Linux 侧"接住 SIGTERM 后 drain"完全不同，因此单独成文件；本模块只在
+//! `cfg(windows)` 下参与编译。
 //!
 //! 服务生命周期：`StartPending` → `Running` → `StopPending` → `Stopped`。
 //! 收到 `Stop` / `Shutdown` 控制信号时通过 oneshot 通知 [`crate::server::run_server`]
@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use log::error;
-use service_manager::{ServiceInstallCtx, ServiceManager};
+use service_manager::{ServiceInstallCtx, ServiceLabel, ServiceManager};
 use std::ffi::OsString;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
@@ -67,6 +67,35 @@ fn set_service_description(description: &str) {
         ),
         Err(e) => println!("Warning: Failed to run sc: {}", e),
     }
+}
+
+/// 查询 SCM 的原始状态
+///
+/// `service-manager` 的 `status()` 把 `sc query` 输出里任何非 RUNNING 的取值都压成
+/// `Stopped(None)`（依赖源码 `sc.rs`），所以 STOP_PENDING 看起来和已停止一样。
+/// 卸载紧跟停止时这会撞上 "marked for deletion"，因此这里直接问 SCM。
+///
+/// 返回小写状态词，与 systemd 的 `is-active` 同一套词汇，上层用
+/// [`super::is_transitional`] 统一判断。服务不存在或无权访问时返回 `None`。
+pub(super) fn scm_state(label: &ServiceLabel) -> Option<&'static str> {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager as Scm, ServiceManagerAccess};
+
+    let manager = Scm::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager
+        .open_service(label.to_qualified_name(), ServiceAccess::QUERY_STATUS)
+        .ok()?;
+    let status = service.query_status().ok()?;
+
+    Some(match status.current_state {
+        ServiceState::Stopped => "stopped",
+        ServiceState::StartPending => "start_pending",
+        ServiceState::StopPending => "stop_pending",
+        ServiceState::Running => "running",
+        ServiceState::ContinuePending => "continue_pending",
+        ServiceState::PausePending => "pause_pending",
+        ServiceState::Paused => "paused",
+    })
 }
 
 /// 把当前进程交给 SCM 的 dispatcher（`--run-as-service` 分支的入口）

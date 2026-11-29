@@ -12,7 +12,7 @@
 - **PROXY Protocol**：挂在 nginx/HAProxy 后自动识别真实客户端 IP
 - **TLS 单栈**：服务端、自检客户端、路径模式上游全部使用 rustls；客户端默认用**系统信任库**校验证书（Windows 证书库 / macOS Keychain / Linux CA bundle），不再链接 OpenSSL
 - 动态缓冲区池（8KB → 256KB 自适应，纯流式零拷贝）
-- Windows / Linux，可安装为系统服务
+- Windows / Linux（systemd），可安装为系统服务；其他平台（含 macOS）不在支持范围
 
 ## 快速开始
 
@@ -92,7 +92,9 @@ curl -x https://127.0.0.1:8443 --proxy-cacert cert.pem https://example.com
 sc query rust-proxy          # Windows 验证
 ```
 
-`server install` 参数与 `start` 一致（`--log-file` 默认落到可执行文件同目录 `proxy.log`），安装时参数写入服务配置。停止/关机时会等待活跃连接处理完毕再退出。
+`server install` 参数与 `start` 一致（`--log-file` 默认落到可执行文件同目录 `proxy.log`），安装时参数写入服务配置。停止/关机时会等待活跃连接处理完毕再退出。`uninstall` 先停服务再删定义，且**幂等**：服务本来就没装时打印一行提示并返回成功。
+
+Linux 侧只支持 systemd：unit 写在 `/etc/systemd/system/rust-proxy.service`；OpenRC、sysvinit、容器内无 init 的环境都不支持（非 systemd 时 `install` 会直接失败，不会悄悄换一套机制）。
 
 服务进程（`--run-as-service`）的参数解析失败时会打出明确的 `error`（含具体失败参数）并以非零码退出，**不会**回退默认值——否则可能丢掉 `--config` 或认证配置，属于 fail-open。
 
@@ -279,8 +281,8 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 | `support/buffer_pool.rs` | 自适应缓冲区池 |
 | `support/logging.rs` | 按大小滚动日志（10MB / 10 个文件） |
 | `client.rs` | `test-proxy` 自检客户端（CONNECT + TLS，证书校验由 `tls_client` 提供） |
-| `service/`（`mod` + `args` + `windows` + `unix`） | 系统服务安装与管理：`args` 负责参数适配与 argv 序列化，状态查询跨平台共用；SCM 与 systemd 的差异各自成文件 |
+| `service/`（`mod` + `windows` + `linux`） | 系统服务安装与管理：只支持 Windows SCM 与 Linux systemd，其他平台编译期拒绝；状态查询、停止等待与文案跨平台共用，SCM 与 systemd 的差异各自成文件。参数适配与 argv 序列化在 `config/service_argv.rs` |
 
-前台 `start` 也支持优雅关停：SIGINT/SIGTERM（Linux/macOS）与 Ctrl+C（Windows）后停止接受新连接、等待活跃连接处理完再退出。
+前台 `start` 与服务模式都支持优雅关停：SIGINT/SIGTERM（Linux）与 Ctrl+C（Windows）后停止接受新连接、等待活跃连接处理完再退出。Linux 服务模式下 SIGTERM 由进程自己接管（不是默认动作直接退出），因此 `systemctl stop` 会一直等到 drain 完成，超过 unit 的 `TimeoutStopSec`（默认 90s）才会被 SIGKILL。
 
 TLS 依赖说明：服务端（`tls.rs`）与客户端（`tls_client.rs`）共用 rustls，因此不再需要 `native-tls`；Linux 构建也不再启用 `openssl/vendored`（它原先只为 native-tls 提供 OpenSSL 后端），不需要 OpenSSL 工具链。但 rustls 默认 crypto provider（`aws-lc-rs`）含 C/汇编实现，本地构建需要 C 编译器，`aws-lc-sys` 通过 CMake 驱动构建，因此还需 CMake；Linux 端的构建与测试后续由 GitHub Actions CI 覆盖。

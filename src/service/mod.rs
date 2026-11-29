@@ -1,14 +1,17 @@
-//! 系统服务安装与管理
+//! 系统服务安装与管理（Windows SCM / Linux systemd）
 //!
 //! 对外只有六个入口：[`install_service`] / [`uninstall_service`] / [`start_service`] /
 //! [`stop_service`] / [`restart_service`] / [`status_service`]，以及服务进程内的
 //! [`run_as_service`]。
 //!
-//! 平台差异被压到两个函数（各子模块的 `install` 与 `run_as_service`）：
-//! - **Linux**：`systemd` 专用 manager，避开 `native()` 在容器 / 非 systemd 环境下
-//!   退化成 sysv 或直接失败；
-//! - **Windows**：原生 SCM manager，装完补一条 `sc description`；
-//! - **其他 Unix**：平台原生 manager。
+//! **平台契约：只支持 Windows 与 Linux（systemd）**，其余平台直接编译失败（见文件
+//! 末尾的 `compile_error!`）。不做"探测降级"——`<dyn ServiceManager>::native()` 在
+//! 容器、非 systemd 发行版、macOS 上会悄悄换一套机制，把"装到哪"变成不确定行为。
+//!
+//! 平台差异压到两个函数（各子模块的 `install` 与 `run_as_service`）：
+//! - **Linux**：显式 `SystemdServiceManager::system()` 写 unit，状态额外用
+//!   `systemctl is-active` 细分 failed / activating；
+//! - **Windows**：原生 SCM manager，装完补一条 `sc description`。
 //!
 //! 服务命令行的**拼装**在 [`crate::config::ServiceArgs::to_argv`]（`config` 层）：
 //! 它只依赖配置类型，与平台无关；放进平台分支就意味着三份字面量各自漂移
@@ -22,19 +25,26 @@ use service_manager::{
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{RunAsServiceArgs, ServerRunArgs};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
-#[cfg(not(windows))]
-mod unix;
 
+#[cfg(target_os = "linux")]
+pub use linux::run_as_service;
 #[cfg(windows)]
 pub use windows::run_as_service;
-#[cfg(not(windows))]
-pub use unix::run_as_service;
+
+// 平台契约：只有两套实现，其他平台不提供"尽力而为"的降级。
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!(
+    "rust-proxy 的系统服务只支持 Windows 与 Linux (systemd)；\
+     其他平台请直接用前台 `start` 子命令运行"
+);
 
 /// 服务名（SCM 的服务名 / systemd 的 unit 名 / `ServiceLabel`）
 const SERVICE_LABEL: &str = "rust-proxy";
@@ -43,9 +53,16 @@ const SERVICE_LABEL: &str = "rust-proxy";
 #[cfg(windows)]
 const DEFAULT_SERVICE_DESCRIPTION: &str = "Rust HTTP Proxy Server";
 
-/// 停止 / 卸载后的等待：给 SCM、systemd 一点时间完成状态迁移。
-/// 紧接着执行 start / uninstall 否则可能撞上 "service is marked for deletion"。
-const SERVICE_STOP_GRACE: Duration = Duration::from_secs(2);
+/// 停止后等待状态迁移的上限
+///
+/// 固定 sleep 既慢又不可靠：服务本来就停着时要白等，drain 慢的时候又不够
+/// （活跃 CONNECT 隧道可能几十秒才收尾）。改为轮询（见 [`wait_until_stopped`]），
+/// 这里只兜住"永远停不下来"的极端情况：与 SCM 的 30 秒等待提示同一量级。
+const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 状态轮询间隔：每次轮询在 Linux 上是 `systemctl` 子进程、在 Windows 上是 SCM 查询，
+/// 别打太密
+const SERVICE_STOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// start 后复检的短暂等待：Type=simple 的 unit 在 `systemctl start` 返回时可能
 /// 还没完成 active/failed 迁移，立刻查一次状态会有竞态。
@@ -66,19 +83,39 @@ fn native_manager() -> Result<Box<dyn ServiceManager>> {
     <dyn ServiceManager>::native().context("Failed to detect service management platform")
 }
 
-/// 查询 stopped 单元的细分状态（仅 Linux systemd 有值）
+/// 查询"停在半路"的细分状态（Windows 的 pending 态 / systemd 的 activating 等）
 ///
-/// `service-manager` 把 `systemctl status` 的退出码 3 统一映射成
-/// `Stopped(None)`，`failed` / `activating` 与普通 `inactive` 都落在这一类。
-/// 这里补一次 `systemctl is-active`，避免把 failed 误报成 stopped。
-#[cfg(not(windows))]
+/// `service-manager` 只看"是不是 RUNNING"，Windows 侧的 `sc query` 解析把任何非
+/// RUNNING 的取值都压成 `Stopped(None)`（依赖源码 `sc.rs` 的 `status`），所以
+/// STOP_PENDING 会被误判成"已停止"。这里补一次平台原生的状态查询。
+#[cfg(target_os = "linux")]
 fn platform_inactive_state(label: &ServiceLabel) -> Option<String> {
-    unix::inactive_state(label)
+    linux::inactive_state(label)
 }
 
 #[cfg(windows)]
-fn platform_inactive_state(_label: &ServiceLabel) -> Option<String> {
-    None
+fn platform_inactive_state(label: &ServiceLabel) -> Option<String> {
+    windows::scm_state(label).map(str::to_string)
+}
+
+/// 过渡态：已经收到停止请求、但进程还没退干净
+///
+/// 停在这里就卸载，SCM 会把服务标成 "marked for deletion"，紧接着的 start / install
+/// 都会失败——这正是原来固定 `sleep(2s)` 想盖住的问题。判断依据是平台原生状态，
+/// 不是 `ServiceStatus`（后者在 Windows 上不区分 pending）。
+fn is_transitional(state: Option<&str>) -> bool {
+    matches!(
+        state,
+        Some(
+            "start_pending"
+                | "stop_pending"
+                | "continue_pending"
+                | "pause_pending"
+                | "activating"
+                | "reloading"
+                | "deactivating"
+        )
+    )
 }
 
 /// 状态展示文本（纯函数，便于不依赖 systemd 的字符串级测试）
@@ -96,11 +133,14 @@ fn render_status(status: &ServiceStatus, inactive_state: Option<&str>) -> String
                 Some("failed") => {
                     format!("Service is failed (unit entered failed state){suffix}")
                 }
-                Some("activating") | Some("reloading") => {
-                    format!("Service is starting (activating){suffix}")
+                Some(state @ ("activating" | "reloading" | "start_pending" | "continue_pending")) => {
+                    format!("Service is starting ({state}){suffix}")
                 }
-                Some("deactivating") => format!("Service is stopping (deactivating){suffix}"),
-                Some(state) if state != "inactive" && state != "unknown" => {
+                Some(state @ ("deactivating" | "stop_pending")) => {
+                    format!("Service is stopping ({state}){suffix}")
+                }
+                // "stopped"（SCM）/ "inactive"（systemd）/ "unknown" 是正常停止，不加后缀
+                Some(state) if !matches!(state, "stopped" | "inactive" | "unknown") => {
                     format!("Service is stopped ({state}){suffix}")
                 }
                 _ => format!("Service is stopped{suffix}"),
@@ -109,7 +149,7 @@ fn render_status(status: &ServiceStatus, inactive_state: Option<&str>) -> String
     }
 }
 
-/// 服务日志排查提示（Linux 给出 systemd 命令，其他平台只给通用建议）
+/// 服务日志排查提示（Linux 给出 systemctl 命令，Windows 只给通用建议）
 fn service_log_hints(label: &ServiceLabel) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -118,7 +158,7 @@ fn service_log_hints(label: &ServiceLabel) -> String {
             "Next steps:\n  systemctl status {name}\n  journalctl -u {name} -n 50 --no-pager"
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         format!("Check the service manager logs for '{}' for details.", label)
     }
@@ -196,21 +236,104 @@ pub fn install_service(run_args: &ServerRunArgs) -> Result<()> {
 
     #[cfg(windows)]
     windows::install(ctx)?;
-    #[cfg(not(windows))]
-    unix::install(ctx)?;
+    #[cfg(target_os = "linux")]
+    linux::install(ctx)?;
 
     println!("Service installed successfully: {}", label);
     Ok(())
+}
+
+/// 停止结果的两种"已不在运行"
+///
+/// `stop` 与 `uninstall` 对"没装"的期望相反：uninstall 当成功（幂等），stop 必须
+/// 报错，否则会打印一句"已停止"而其实什么都没发生。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopOutcome {
+    Stopped,
+    NotInstalled,
+}
+
+/// 停止服务，并等它真正退到"已停止"
+///
+/// 四步都是踩过的坑：
+/// 1. 先判定"没装"，别让 `stop` 抛平台各自的错误码——systemd 的 "Unit not loaded"
+///    与 SCM 的 1062 文案完全不同，靠字符串映射不可靠；
+/// 2. 只要装了就先尝试 `stop`，**不按 `ServiceStatus` 决定要不要停**：systemd 把
+///    `activating` 也归进 `Stopped`，跳过 stop 会让启动中的服务一直卡到超时；
+/// 3. `stop` 失败后复查一次状态：查到 `Running` 到真正调用之间有竞态，进程可能
+///    自己退了（或本来就没启动），此时不该把失败报给用户；
+/// 4. 轮询等状态迁移，而不是固定 `sleep`（见 [`wait_until_stopped`]），且判据是
+///    **平台原生状态**：Windows 的 STOP_PENDING 在 `ServiceStatus` 里已经表现为
+///    `Stopped`，只看后者会在进程还在 drain 时就去卸载。
+fn stop_and_wait(manager: &dyn ServiceManager, label: &ServiceLabel) -> Result<StopOutcome> {
+    let probe = || -> Result<ServiceStatus> {
+        manager
+            .status(ServiceStatusCtx {
+                label: label.clone(),
+            })
+            .context("Failed to get service status")
+    };
+
+    if matches!(probe()?, ServiceStatus::NotInstalled) {
+        return Ok(StopOutcome::NotInstalled);
+    }
+
+    if let Err(e) = manager.stop(ServiceStopCtx {
+        label: label.clone(),
+    }) {
+        // 已停止 / 正在停止时 `stop` 也会失败（SCM 返回 1062），复查后放行
+        if matches!(probe(), Ok(ServiceStatus::Running) | Err(_)) {
+            return Err(anyhow::Error::new(e).context("Failed to stop service"));
+        }
+    }
+
+    let settled = || -> Result<bool> {
+        match probe()? {
+            ServiceStatus::Running => Ok(false),
+            ServiceStatus::NotInstalled => Ok(true),
+            // 平台状态查不到（权限不足 / 服务刚消失）时只能信 `ServiceStatus`
+            ServiceStatus::Stopped(_) => {
+                Ok(!is_transitional(platform_inactive_state(label).as_deref()))
+            }
+        }
+    };
+
+    wait_until_stopped(settled, SERVICE_STOP_TIMEOUT, SERVICE_STOP_POLL_INTERVAL)
+        .with_context(|| format!("Service '{}' did not stop in time", label))?;
+    Ok(StopOutcome::Stopped)
+}
+
+/// 轮询直到服务真的停止
+///
+/// `settled` 返回 `true` = 已经不在运行、也没有停在过渡态。用闭包而不是
+/// `&dyn ServiceManager`，只为了单测能喂假的判定序列。
+fn wait_until_stopped<S>(mut settled: S, timeout: Duration, interval: Duration) -> Result<()>
+where
+    S: FnMut() -> Result<bool>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if settled()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!("service still stopping after {:?}", timeout));
+        }
+        std::thread::sleep(interval);
+    }
 }
 
 pub fn uninstall_service() -> Result<()> {
     let label = service_label();
     let manager = native_manager()?;
 
-    let _ = manager.stop(ServiceStopCtx {
-        label: label.clone(),
-    });
-    std::thread::sleep(SERVICE_STOP_GRACE);
+    // 先停再卸：SCM 拒绝卸载 Running 的服务；systemd 会把 unit 文件删掉但进程还在，
+    // 留下"文件没了、进程还在"的僵尸状态，比卸载失败更难收拾。
+    // 没装就当成功（幂等），文案复用 `render_status`，别和 `status` 命令说两套话。
+    if stop_and_wait(&*manager, &label)? == StopOutcome::NotInstalled {
+        println!("{}", render_status(&ServiceStatus::NotInstalled, None));
+        return Ok(());
+    }
 
     manager
         .uninstall(ServiceUninstallCtx {
@@ -226,34 +349,44 @@ pub fn start_service() -> Result<()> {
     let label = service_label();
     let manager = native_manager()?;
 
+    start_and_verify(&*manager, &label)?;
+    println!("Service started successfully");
+    Ok(())
+}
+
+/// 启动服务，并验证它真的在跑
+///
+/// Linux：`systemctl start` 对 Type=simple 的 unit 只保证"已 fork"，进程随后立刻
+/// 退出时它仍返回 0。必须复检状态，否则会把失败的服务报告成启动成功。
+fn start_and_verify(manager: &dyn ServiceManager, label: &ServiceLabel) -> Result<()> {
     manager
         .start(ServiceStartCtx {
             label: label.clone(),
         })
         .context("Failed to start service")?;
 
-    // Linux：`systemctl start` 对 Type=simple 的 unit 只保证"已 fork"，进程随后
-    // 立刻退出时它仍返回 0。必须复检状态，否则会把失败的服务报告成启动成功。
     // 用 `cfg!` 而非 `#[cfg]`，让这段代码在所有平台都参与类型检查，运行时仅 Linux 生效。
     if cfg!(target_os = "linux") {
-        let mut status = manager.status(ServiceStatusCtx {
-            label: label.clone(),
-        });
+        let probe = || {
+            manager.status(ServiceStatusCtx {
+                label: label.clone(),
+            })
+        };
+
+        let mut status = probe();
         if !matches!(&status, Ok(ServiceStatus::Running)) {
             std::thread::sleep(SERVICE_START_VERIFY_GRACE);
-            status = manager.status(ServiceStatusCtx {
-                label: label.clone(),
-            });
+            status = probe();
         }
 
         match status {
             Ok(ServiceStatus::Running) => {}
             Ok(status) => {
-                let inactive = platform_inactive_state(&label);
+                let inactive = platform_inactive_state(label);
                 eprintln!(
                     "Service did not stay running: {}\n{}",
                     render_status(&status, inactive.as_deref()),
-                    service_log_hints(&label)
+                    service_log_hints(label)
                 );
                 return Err(anyhow::anyhow!(
                     "Service '{}' failed to stay running",
@@ -263,7 +396,7 @@ pub fn start_service() -> Result<()> {
             Err(e) => {
                 eprintln!(
                     "Failed to verify service status after start: {e}\n{}",
-                    service_log_hints(&label)
+                    service_log_hints(label)
                 );
                 return Err(anyhow::anyhow!(
                     "Failed to verify service status after start: {e}"
@@ -272,7 +405,6 @@ pub fn start_service() -> Result<()> {
         }
     }
 
-    println!("Service started successfully");
     Ok(())
 }
 
@@ -280,20 +412,25 @@ pub fn stop_service() -> Result<()> {
     let label = service_label();
     let manager = native_manager()?;
 
-    manager
-        .stop(ServiceStopCtx {
-            label: label.clone(),
-        })
-        .context("Failed to stop service")?;
+    if stop_and_wait(&*manager, &label)? == StopOutcome::NotInstalled {
+        return Err(anyhow::anyhow!("Service '{}' is not installed", label));
+    }
 
     println!("Service stopped successfully");
     Ok(())
 }
 
 pub fn restart_service() -> Result<()> {
-    stop_service()?;
-    std::thread::sleep(SERVICE_STOP_GRACE);
-    start_service()?;
+    let label = service_label();
+    let manager = native_manager()?;
+
+    // 不复用 `stop_service` / `start_service`：那两个各打一行成功文案，而 restart
+    // 只想说一句；顺带省掉重复的 manager 探测与重复的等待。
+    if stop_and_wait(&*manager, &label)? == StopOutcome::NotInstalled {
+        return Err(anyhow::anyhow!("Service '{}' is not installed", label));
+    }
+    start_and_verify(&*manager, &label)?;
+
     println!("Service restarted successfully");
     Ok(())
 }
@@ -671,6 +808,18 @@ mod tests {
         let activating = render_status(&ServiceStatus::Stopped(None), Some("activating"));
         assert!(activating.contains("starting"), "{activating}");
 
+        // Windows 侧：STOP_PENDING 必须说"正在停止"，不能在关停期间报"已停止"
+        let stopping = render_status(&ServiceStatus::Stopped(None), Some("stop_pending"));
+        assert!(stopping.contains("stopping"), "{stopping}");
+        let starting = render_status(&ServiceStatus::Stopped(None), Some("start_pending"));
+        assert!(starting.contains("starting"), "{starting}");
+
+        // "stopped"（SCM）/ "inactive"（systemd）是正常停止，不加括号后缀
+        assert_eq!(
+            render_status(&ServiceStatus::Stopped(None), Some("stopped")),
+            "Service is stopped"
+        );
+
         // service-manager 若将来带上 reason，后缀不能被丢掉
         let with_reason = render_status(
             &ServiceStatus::Stopped(Some("exit code 1".into())),
@@ -691,9 +840,82 @@ mod tests {
                 "{hints}"
             );
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
             assert!(hints.contains("service manager logs"), "{hints}");
         }
+    }
+
+    /// 轮询必须一直等到服务真的停下，而不是查一次就返回
+    ///
+    /// 这正是"固定 sleep 2 秒"替换成轮询后要守住的契约：drain 可能要多等几轮。
+    #[test]
+    fn test_wait_until_stopped_polls_until_settled() {
+        let calls = std::cell::Cell::new(0u32);
+        let settled = || {
+            calls.set(calls.get() + 1);
+            Ok(calls.get() >= 3)
+        };
+
+        wait_until_stopped(settled, Duration::from_secs(1), Duration::from_millis(1)).unwrap();
+        assert_eq!(calls.get(), 3, "应当轮询到第三次判定为止");
+    }
+
+    /// 已经停着时零等待：不允许再 sleep 一轮
+    #[test]
+    fn test_wait_until_stopped_returns_immediately_when_already_settled() {
+        let calls = std::cell::Cell::new(0u32);
+        let settled = || {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+
+        wait_until_stopped(settled, Duration::from_secs(1), Duration::from_millis(1)).unwrap();
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// 风险：停不下来时不能挂死，必须带上超时信息报错
+    #[test]
+    fn test_wait_until_stopped_times_out() {
+        let settled = || Ok(false);
+
+        let err = wait_until_stopped(settled, Duration::from_millis(20), Duration::from_millis(5))
+            .expect_err("永远未停止必须超时报错");
+        assert!(
+            err.to_string().contains("still stopping"),
+            "错误信息应说明超时原因：{err}"
+        );
+    }
+
+    /// 状态查询本身失败时立即传播，而不是当成"没在跑"
+    #[test]
+    fn test_wait_until_stopped_propagates_probe_error() {
+        let settled = || Err(anyhow::anyhow!("boom"));
+
+        let err = wait_until_stopped(settled, Duration::from_secs(1), Duration::from_millis(1))
+            .expect_err("查询失败必须上报");
+        assert!(err.to_string().contains("boom"), "{err}");
+    }
+
+    /// 风险：Windows 的 STOP_PENDING 在 `ServiceStatus` 里等同于已停止，
+    /// 若 `is_transitional` 漏判，卸载会在进程还在 drain 时执行（marked for deletion）。
+    #[test]
+    fn test_is_transitional_recognizes_pending_states() {
+        for state in [
+            "stop_pending",
+            "start_pending",
+            "continue_pending",
+            "pause_pending",
+            "activating",
+            "reloading",
+            "deactivating",
+        ] {
+            assert!(is_transitional(Some(state)), "{state} 属于过渡态");
+        }
+
+        for state in ["stopped", "inactive", "failed", "unknown", "running"] {
+            assert!(!is_transitional(Some(state)), "{state} 不是过渡态");
+        }
+        assert!(!is_transitional(None), "查不到平台状态时不能判为过渡态");
     }
 }

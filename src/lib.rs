@@ -31,7 +31,8 @@
 //!   server        → protocol, transport, support, config（监听、分派、优雅关闭；
 //!                   三态配置在这里翻译成各层的自有类型。目录按启动阶段拆：
 //!                   startup 证书/绑定/横幅、conn 连接期上下文、accept 主循环）
-//!   service       → config, app::bootstrap, server（系统服务安装与管理）
+//!   service       → config, app::bootstrap, server（系统服务安装与管理，
+//!                   仅 Windows SCM / Linux systemd，其他平台编译期拒绝）
 //!   client        → support::net, transport::tls_client（`test-proxy` 自检客户端）
 //!   app           → 以上全部 + clap 分派
 //!   app::bootstrap→ config, support::logging, server（唯一的启动装配实现：

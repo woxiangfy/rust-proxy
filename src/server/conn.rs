@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-use crate::config::{Args, AuthUser, ProxyProtocolMode};
+use crate::config::{Args, ProxyProtocolMode};
+use crate::protocol::auth::Credentials;
 use crate::protocol::dispatch::{handle_client, handle_client_with_addr};
 use crate::protocol::path_proxy::PathProxyConfig;
 use crate::support::buffer_pool::BufferPool;
@@ -41,7 +42,7 @@ pub(super) struct ConnContext {
     timeout: u64,
     buffer_pool: BufferPool,
     /// 认证表；`None` 表示不启用认证
-    auth: Option<Arc<[AuthUser]>>,
+    auth: Option<Arc<Credentials>>,
     path_proxy: Arc<Option<PathProxyConfig>>,
     /// accept 分派要按 listener 选择是否先解析 PROXY 头
     pub(super) pp_policy: PpPolicy,
@@ -79,10 +80,18 @@ impl ConnContext {
             None => None,
         };
 
+        // 配置类型 → 协议层自有凭据：认证逻辑不依赖 `config`，凭据来源换实现时
+        // 只需改这一处转换。
+        let auth = args.auth.as_ref().map(|users| {
+            Arc::new(Credentials::new(
+                users.iter().map(|u| (u.username.clone(), u.password.clone())),
+            ))
+        });
+
         Ok(Self {
             timeout: args.timeout,
             buffer_pool: BufferPool::new(),
-            auth: args.auth.clone().map(Arc::from),
+            auth,
             path_proxy: Arc::new(path_proxy),
             pp_policy: PpPolicy {
                 http_mode: pp_parse_mode(args.http_proxy_protocol),

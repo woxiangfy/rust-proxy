@@ -20,14 +20,17 @@
 //!                 connect（CONNECT 隧道）classic（经典转发流水线）
 //!                 forward（目标构造与上游请求头）relay（两条链路共用的转发原语）
 //!                 path_proxy（路径前缀直连）auth  http_util  http_body  http_response
-//!   → config（仅 `AuthUser`）, support, transport::stream, transport::tls_client
+//!   → support, transport::stream, transport::tls_client
+//!     （**不依赖 config**：凭据入参是协议层自有的 `auth::Credentials`，
+//!       `config::AuthUser` → `Credentials` 的转换在 server 装配层）
 //!
 //! 配置层 config：mod（模型与运行时派生）schema（声明层唯一真源）
 //!   → support::logging
 //!
 //! 装配与外围：
 //!   server        → protocol, transport, support, config（监听、分派、优雅关闭；
-//!                   三态配置在这里翻译成各层的自有类型）
+//!                   三态配置在这里翻译成各层的自有类型。目录按启动阶段拆：
+//!                   startup 证书/绑定/横幅、conn 连接期上下文、accept 主循环）
 //!   service       → config, app::bootstrap, server（系统服务安装与管理）
 //!   client        → support::net, transport::tls_client（`test-proxy` 自检客户端）
 //!   app           → 以上全部 + clap 分派

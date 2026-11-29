@@ -3,8 +3,9 @@
 //! 本模块只决定"一条客户端连接上发生什么、按什么顺序"，具体转发实现在
 //! [`crate::protocol::connect`] 与 [`crate::protocol::classic`]。
 
-use crate::config::AuthUser;
-use crate::protocol::auth::{check_path_auth, check_proxy_auth, send_auth_required, send_path_auth_required};
+use crate::protocol::auth::{
+    check_path_auth, check_proxy_auth, send_auth_required, send_path_auth_required, Credentials,
+};
 use crate::protocol::classic::{handle_http_request_generic, ClassicRequest};
 use crate::protocol::connect::handle_connect_generic;
 use crate::protocol::forward::ForwardTarget;
@@ -34,7 +35,7 @@ pub async fn handle_client(
     client: TcpStream,
     timeout: u64,
     buffer_pool: BufferPool,
-    auth: Option<Arc<[AuthUser]>>,
+    auth: Option<Arc<Credentials>>,
     path_proxy: Arc<Option<PathProxyConfig>>,
 ) {
     let client_addr = match client.peer_addr() {
@@ -58,7 +59,7 @@ pub async fn handle_client_with_addr<S>(
     client_addr: SocketAddr,
     timeout: u64,
     buffer_pool: BufferPool,
-    auth: Option<Arc<[AuthUser]>>,
+    auth: Option<Arc<Credentials>>,
     path_proxy: Arc<Option<PathProxyConfig>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -75,7 +76,7 @@ async fn handle_client_generic<S>(
     client_addr: SocketAddr,
     timeout: u64,
     buffer_pool: BufferPool,
-    auth: Option<Arc<[AuthUser]>>,
+    auth: Option<Arc<Credentials>>,
     path_proxy: Arc<Option<PathProxyConfig>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

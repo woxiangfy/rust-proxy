@@ -267,7 +267,7 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 | `protocol/path_proxy.rs` | 路径前缀模式：前缀匹配、配置校验与请求编排（门面） |
 | `protocol/path_proxy/upstream.rs` | 路径前缀模式：上游连接建立（http / https TLS） |
 | `protocol/path_proxy/response.rs` | 路径前缀模式：响应头读取/重建、Location 重写与响应流回传 |
-| `protocol/auth.rs` | Basic 凭据校验（等时比较）、407 / 401 质询 |
+| `protocol/auth.rs` | Basic 凭据校验（等时比较）、407 / 401 质询；入参为协议层自有的 `Credentials`，不依赖 config |
 | `protocol/http_util.rs` | 头部结束查找、逐跳头判定、authority 构造 |
 | `protocol/http_body.rs` | chunked 分帧状态机与流式转发 |
 | `protocol/http_response.rs` | 代理自产响应（404 / 407 / 401 / 431 / 502 / 400 共用骨架，404/431 在此定义） |

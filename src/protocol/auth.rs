@@ -5,19 +5,68 @@
 //! - 路径前缀直连（直接访问网址）→ `401` + `WWW-Authenticate`，浏览器才会弹登录框
 //!
 //! 凭据比较是等时的（[`constant_time_eq`]），避免通过响应时间推测用户名/密码前缀。
+//!
+//! 本模块**不认识配置结构**：入参是协议层自有的 [`Credentials`]，由装配层
+//! （[`crate::server`]）从 `config::AuthUser` 转换而来。这样凭据来源将来换成
+//! 数据库、环境变量或外部认证服务时，改的是装配层，不是认证逻辑。
 
-use crate::config::AuthUser;
 use crate::protocol::http_response::write_response;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
+
+/// 一份代理凭据（用户名 + 密码）
+struct Credential {
+    username: String,
+    password: String,
+}
+
+/// 可接受的代理凭据集合
+///
+/// 只暴露"这对凭据是否被接受"这一个判断，比较过程等时（见 [`constant_time_eq`]）。
+/// 构造发生在装配层，认证逻辑因此与凭据的存储形式解耦。
+pub struct Credentials {
+    entries: Vec<Credential>,
+}
+
+impl Credentials {
+    /// 由 `(用户名, 密码)` 序列构造
+    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|(username, password)| Credential { username, password })
+                .collect(),
+        }
+    }
+
+    /// 凭据是否命中
+    ///
+    /// 对每个候选用非短路的 `&` 逐个比对：`&&` 会在用户名不匹配时跳过密码比较，
+    /// 攻击者可借响应时间推断"用户名是否存在"。两个字段都用等时比较。
+    fn accepts(&self, username: &str, password: &str) -> bool {
+        self.entries.iter().any(|c| {
+            constant_time_eq(c.username.as_bytes(), username.as_bytes())
+                & constant_time_eq(c.password.as_bytes(), password.as_bytes())
+        })
+    }
+}
+
+/// 手写 `Debug`：密码不进入任何日志或调试输出（与 `config::AuthUser` 同一不变量）
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("users", &self.entries.len())
+            .finish()
+    }
+}
 
 /// 校验请求中的 `Proxy-Authorization` 头是否符合配置的用户列表。
 ///
 /// 实现标准 HTTP Basic 认证（RFC 7617）：从请求头中提取
 /// `Proxy-Authorization: Basic <base64(user:pass)>`，解码后与 `users` 比对。
 /// 头缺失、方案不符、Base64 解码失败或凭据不匹配均返回 `false`。
-pub(super) fn check_proxy_auth(request_data: &str, users: &[AuthUser]) -> bool {
+pub(super) fn check_proxy_auth(request_data: &str, users: &Credentials) -> bool {
     match extract_basic_credentials(request_data, "proxy-authorization") {
         Some(creds) => verify_basic_credentials(creds, users),
         None => false,
@@ -55,7 +104,7 @@ impl PathAuthSource {
 /// 上游请求中移除——只移除"真正被用来认证"的那一个，另一个可留给目标站点使用。
 pub(super) fn check_path_auth(
     request_data: &str,
-    users: &[AuthUser],
+    users: &Credentials,
 ) -> Option<PathAuthSource> {
     for source in [
         PathAuthSource::Authorization,
@@ -71,7 +120,7 @@ pub(super) fn check_path_auth(
 }
 
 /// 校验 `Basic` 凭据（base64 的 `user:pass`）是否命中用户列表
-fn verify_basic_credentials(credentials: &str, users: &[AuthUser]) -> bool {
+fn verify_basic_credentials(credentials: &str, users: &Credentials) -> bool {
     // Base64 解码凭据
     let decoded = match BASE64_STANDARD.decode(credentials.trim()) {
         Ok(d) => d,
@@ -88,12 +137,7 @@ fn verify_basic_credentials(credentials: &str, users: &[AuthUser]) -> bool {
         None => return false,
     };
 
-    // 用非短路的 `&` 逐个候选比对：`&&` 会在用户名不匹配时跳过密码比较，
-    // 攻击者可借响应时间推断"用户名是否存在"。两个字段都用等时比较。
-    users.iter().any(|u| {
-        constant_time_eq(u.username.as_bytes(), username.as_bytes())
-            & constant_time_eq(u.password.as_bytes(), password.as_bytes())
-    })
+    users.accepts(username, password)
 }
 
 /// 凭据的等时比较
@@ -186,11 +230,16 @@ pub(super) async fn send_path_auth_required<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
 
-    fn make_users() -> Vec<AuthUser> {
-        vec![AuthUser {
-            username: "admin".into(),
-            password: "secret".into(),
-        }]
+    fn creds(pairs: &[(&str, &str)]) -> Credentials {
+        Credentials::new(
+            pairs
+                .iter()
+                .map(|(u, p)| ((*u).to_string(), (*p).to_string())),
+        )
+    }
+
+    fn make_users() -> Credentials {
+        creds(&[("admin", "secret")])
     }
 
     #[test]
@@ -294,16 +343,7 @@ mod tests {
 
     #[test]
     fn test_auth_multiple_users_match_any() {
-        let users = vec![
-            AuthUser {
-                username: "admin".into(),
-                password: "secret".into(),
-            },
-            AuthUser {
-                username: "guest".into(),
-                password: "guest".into(),
-            },
-        ];
+        let users = creds(&[("admin", "secret"), ("guest", "guest")]);
         // "guest:guest" -> base64 "Z3Vlc3Q6Z3Vlc3Q="
         let req = "GET http://example.com/ HTTP/1.1\r\n\
             Proxy-Authorization: Basic Z3Vlc3Q6Z3Vlc3Q=\r\n\
@@ -314,10 +354,7 @@ mod tests {
     #[test]
     fn test_auth_password_with_colon_supported() {
         // 密码 "p:a:s:s" 按第一个冒号拆分，密码部分为 "a:s:s"
-        let users = vec![AuthUser {
-            username: "u".into(),
-            password: "a:s:s".into(),
-        }];
+        let users = creds(&[("u", "a:s:s")]);
         // "u:a:s:s" -> base64
         let creds = BASE64_STANDARD.encode("u:a:s:s");
         let req = format!(
@@ -432,10 +469,7 @@ mod tests {
 
     #[test]
     fn test_auth_requires_both_username_and_password() {
-        let users = vec![AuthUser {
-            username: "alice".into(),
-            password: "s3cret".into(),
-        }];
+        let users = creds(&[("alice", "s3cret")]);
         // 用户名对、密码错 → 拒绝
         assert!(!verify_basic_credentials(
             &BASE64_STANDARD.encode("alice:wrong"),

@@ -43,11 +43,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 mod response;
 mod upstream;
 
-use crate::protocol::relay::{
-    send_upstream_request, RelayLink, RequestBodyForward, SendRequestError,
-};
+use crate::protocol::relay::{send_upstream_request, RequestBodyForward, SendRequestError};
 use response::{forward_response, ResponseDelivery};
 use upstream::connect_upstream;
+
+/// 日志标签：`relay` 只接受 `&'static str`，标签由链路自己声明（`response` 也用它）
+pub(super) const RELAY_LINK: &str = "path-proxy";
 /// 路径前缀直连模式配置
 #[derive(Debug, Clone)]
 pub struct PathProxyConfig {
@@ -261,7 +262,7 @@ pub(super) async fn handle_path_proxy<S>(
     };
 
     // ── 4. 转发请求（写头 → 按需应答 100-continue → 转发 body）──
-    // 与经典代理共用 relay::send_upstream_request，仅用 RelayLink 区分日志来源
+    // 与经典代理共用 relay::send_upstream_request，仅用日志标签区分来源
     let buffered_body = &request_data[head_end..];
     match send_upstream_request(
         &mut client,
@@ -271,7 +272,7 @@ pub(super) async fn handle_path_proxy<S>(
             buffered: buffered_body,
             timeout,
             buffer_pool,
-            link: RelayLink::PathPrefix,
+            link: RELAY_LINK,
             client_addr,
         },
     )

@@ -76,7 +76,7 @@ pub(super) fn classify_client_write_error(
 
 /// 把写客户端失败映射为拷贝循环的结束状态
 fn outcome_for_client_write_error(e: &std::io::Error, link: RelayLink) -> RelayOutcome {
-    match classify_client_write_error(e, link.label()) {
+    match classify_client_write_error(e, link) {
         ClientWriteFailure::Stalled => RelayOutcome::ClientStalled,
         ClientWriteFailure::Gone => RelayOutcome::ClientGone,
     }
@@ -157,28 +157,20 @@ impl From<BodyForwardError> for SendRequestError {
     }
 }
 
-/// 请求体转发所属链路（日志里用于区分经典代理与路径前缀）
-#[derive(Clone, Copy)]
-pub(super) enum RelayLink {
-    Classic,
-    PathPrefix,
-}
-
-impl RelayLink {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            RelayLink::Classic => "classic",
-            RelayLink::PathPrefix => "path-proxy",
-        }
-    }
-}
+/// 日志标签：标识本次转发来自哪条链路
+///
+/// 共享原语只把标签原样拼进日志，所以这里收的是 `&'static str` 而不是一个枚举。
+/// 枚举会把"系统里有哪几条链路"这个**调用方的事实**编码进共享模块：每加一条链路
+/// （比如将来做 SOCKS 或透明代理）都要回来改这里，而 relay 对它们一无所知。
+/// 标签由各链路自己声明，见 `classic::RELAY_LINK` / `path_proxy::RELAY_LINK`。
+pub(super) type RelayLink = &'static str;
 
 /// 请求体读/写失败时的统一日志：benign 关闭记 debug，其余记 warn
 fn log_body_error(link: RelayLink, client_addr: SocketAddr, framing: &str, e: &std::io::Error) {
     if is_benign_close_error(e) {
         debug!(
             "[{}] request body ({} framing) from {} ended: {}",
-            link.label(),
+            link,
             framing,
             client_addr,
             e
@@ -186,7 +178,7 @@ fn log_body_error(link: RelayLink, client_addr: SocketAddr, framing: &str, e: &s
     } else {
         warn!(
             "[{}] failed to forward request body ({} framing) from {}: {}",
-            link.label(),
+            link,
             framing,
             client_addr,
             e
@@ -201,11 +193,11 @@ fn log_body_error(link: RelayLink, client_addr: SocketAddr, framing: &str, e: &s
 /// benign 关闭记 debug，其余记 warn，级别口径与 [`log_body_error`] 一致。
 fn log_send_error(link: RelayLink, client_addr: SocketAddr, stage: &str, e: &std::io::Error) {
     if is_benign_close_error(e) {
-        debug!("[{}] {} for {} ended: {}", link.label(), stage, client_addr, e);
+        debug!("[{}] {} for {} ended: {}", link, stage, client_addr, e);
     } else {
         warn!(
             "[{}] failed to send {} for {}: {}",
-            link.label(),
+            link,
             stage,
             client_addr,
             e
@@ -298,7 +290,7 @@ where
             // 客户端提前关闭：body 不完整，但请求头已送达，仍可尝试读响应
             warn!(
                 "[{}] client {} closed before sending complete request body ({} / {} bytes)",
-                link.label(),
+                link,
                 client_addr,
                 sent,
                 cl
@@ -389,7 +381,7 @@ mod tests {
                 &mut client,
                 &mut upstream,
                 Duration::from_millis(100),
-                RelayLink::Classic,
+                "classic",
             ),
         )
         .await;
@@ -408,13 +400,13 @@ mod tests {
 
     /// 客户端在 `Content-Length` 声明完成前关闭：已转发字节数必须如实返回
     ///
-    /// 两条链路共用同一实现，`RelayLink` 只影响日志标签，因此这里对两个标签各跑一遍：
+    /// 两条链路共用同一实现，标签只影响日志，因此这里对两个标签各跑一遍：
     /// 行为（返回 `Ok(已发送字节)`、不报错、上游收到已发部分）必须完全一致。
     #[tokio::test]
     async fn test_forward_request_body_reports_short_body_on_early_disconnect() {
         use tokio::io::AsyncWriteExt;
 
-        for link in [RelayLink::Classic, RelayLink::PathPrefix] {
+        for link in ["classic", "path-proxy"] {
             let (mut client, mut peer) = tokio::io::duplex(64);
             let mut upstream: Vec<u8> = Vec::new();
             let pool = BufferPool::new();
@@ -443,7 +435,7 @@ mod tests {
             .await
             .expect("客户端提前关闭不是 io 错误，由调用方决定是否继续读响应");
 
-            assert_eq!(sent, 3, "只应报告实际写出的 3 字节（{:?}）", link.label());
+            assert_eq!(sent, 3, "只应报告实际写出的 3 字节（{:?}）", link);
             assert_eq!(upstream, b"abc", "已收到的部分必须转发给上游");
         }
     }
@@ -460,7 +452,7 @@ mod tests {
             matches!(
                 outcome_for_client_write_error(
                     &Error::new(ErrorKind::TimedOut, "stalled"),
-                    RelayLink::Classic
+                    "classic"
                 ),
                 RelayOutcome::ClientStalled
             ),
@@ -473,7 +465,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    outcome_for_client_write_error(&Error::new(kind, "closed"), RelayLink::Classic),
+                    outcome_for_client_write_error(&Error::new(kind, "closed"), "classic"),
                     RelayOutcome::ClientGone
                 ),
                 "{:?} 必须归为 ClientGone",
@@ -495,7 +487,7 @@ mod tests {
             &mut client,
             &mut upstream,
             Duration::from_millis(100),
-            RelayLink::Classic,
+            "classic",
         )
         .await;
 
@@ -519,7 +511,7 @@ mod tests {
             &mut client,
             &mut upstream,
             Duration::from_millis(50),
-            RelayLink::PathPrefix,
+            "path-proxy",
         )
         .await;
 
@@ -551,7 +543,7 @@ mod tests {
                 buffered: b"abc",
                 timeout: Duration::from_millis(100),
                 buffer_pool: &pool,
-                link: RelayLink::Classic,
+                link: "classic",
                 client_addr: addr(),
             },
         )
@@ -589,7 +581,7 @@ mod tests {
                 buffered: b"",
                 timeout: Duration::from_millis(200),
                 buffer_pool: &pool,
-                link: RelayLink::Classic,
+                link: "classic",
                 client_addr: addr(),
             },
         )
@@ -620,7 +612,7 @@ mod tests {
                 buffered: b"",
                 timeout: Duration::from_millis(200),
                 buffer_pool: &pool,
-                link: RelayLink::PathPrefix,
+                link: "path-proxy",
                 client_addr: addr(),
             },
         )
@@ -650,7 +642,7 @@ mod tests {
                 buffered: b"",
                 timeout: Duration::from_millis(20),
                 buffer_pool: &pool,
-                link: RelayLink::Classic,
+                link: "classic",
                 client_addr: addr(),
             },
         )

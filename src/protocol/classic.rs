@@ -13,7 +13,7 @@
 use crate::protocol::forward::{ForwardTarget, UpstreamHead};
 use crate::protocol::http_response::send_error;
 use crate::protocol::relay::{
-    copy_upstream_to_client, send_upstream_request, RelayLink, RelayOutcome, RequestBodyForward,
+    copy_upstream_to_client, send_upstream_request, RelayOutcome, RequestBodyForward,
     SendRequestError,
 };
 use crate::support::buffer_pool::BufferPool;
@@ -37,7 +37,7 @@ async fn relay_response<S>(
     S: AsyncWrite + Unpin,
 {
     let (outcome, copy_bytes) =
-        copy_upstream_to_client(client, upstream, timeout, RelayLink::Classic).await;
+        copy_upstream_to_client(client, upstream, timeout, RELAY_LINK).await;
 
     match outcome {
         // 正常收尾：完成日志在下方统一输出
@@ -76,6 +76,9 @@ async fn relay_response<S>(
         copy_bytes / 1024
     );
 }
+
+/// 日志标签：`relay` 的类型别名只接受 `&'static str`，标签由链路自己声明
+const RELAY_LINK: &str = "classic";
 
 /// 一次经典转发的输入（分派层已完成请求行解析与分类）
 ///
@@ -159,7 +162,7 @@ pub(super) async fn handle_http_request_generic<S>(
             buffered: body,
             timeout: timeout_duration,
             buffer_pool: &buffer_pool,
-            link: RelayLink::Classic,
+            link: RELAY_LINK,
             client_addr,
         },
     )

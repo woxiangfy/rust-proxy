@@ -10,8 +10,9 @@
 //! - **Windows**：原生 SCM manager，装完补一条 `sc description`；
 //! - **其他 Unix**：平台原生 manager。
 //!
-//! 服务命令行的**拼装**留在本模块：它只依赖 [`ServerRunArgs`]，与平台无关。
-//! 放进平台分支就意味着三份字面量各自漂移（前三轮修掉的 B10 正是这个问题）。
+//! 服务命令行的**拼装**在 [`crate::config::ServiceArgs::to_argv`]（`config` 层）：
+//! 它只依赖配置类型，与平台无关；放进平台分支就意味着三份字面量各自漂移
+//! （前三轮修掉的 B10 正是这个问题）。本模块只负责定位可执行文件与工作目录。
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -24,9 +25,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::{RunAsServiceArgs, ServerRunArgs};
-
-/// 服务参数适配层（`ServiceArgs` 的构造与 argv 序列化）
-mod args;
 
 #[cfg(windows)]
 mod windows;
@@ -173,7 +171,7 @@ fn build_service_command(run_args: &ServerRunArgs) -> Result<(PathBuf, PathBuf, 
         .context("Failed to get executable directory")?
         .to_path_buf();
 
-    // argv 拼装全部收敛到 `ServiceArgs::to_argv`（见 `service/args.rs`），
+    // argv 拼装全部收敛到 `ServiceArgs::to_argv`（见 `config/service_argv.rs`），
     // 这里只负责定位可执行文件与工作目录。
     let command_args = crate::config::ServiceArgs::from_run_args(run_args).to_argv()?;
 

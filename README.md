@@ -246,16 +246,16 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 
 ## 架构
 
-代码已整理为库（`src/lib.rs`）+ 薄壳二进制（`src/main.rs`，11 行），因此集成测试可以起真实代理做端到端验证。客户端入口位于 `src/protocol/dispatch.rs`（经 `src/protocol/proxy.rs` 门面 re-export），保持 `<S: AsyncRead + AsyncWrite>` 泛型，实现传输层无关（HTTP 明文 / TLS）的请求处理。
+代码已整理为库（`src/lib.rs`）+ 薄壳二进制（`src/main.rs`，11 行），因此集成测试可以起真实代理做端到端验证。客户端入口位于 `src/protocol/dispatch.rs`（库外调用经 `src/protocol/proxy.rs` 门面 re-export，crate 内部直接引用 `dispatch`），保持 `<S: AsyncRead + AsyncWrite>` 泛型，实现传输层无关（HTTP 明文 / TLS）的请求处理。
 
 | 模块 | 职责 |
 | --- | --- |
 | `lib.rs` / `main.rs` | 库入口（分层导出、保留少数旧路径别名）/ 薄壳二进制 |
-| `app.rs` | 进程编排：运行时装配、关停信号、子命令分派 |
+| `app.rs` / `app/bootstrap.rs` | 进程编排：子命令分派 / 唯一的启动装配（解析 → 日志 → Tokio 运行时 → `run_server`）、前台关停信号 |
 | `server.rs` | 监听管理、连接分发（`ConnContext`）、优雅关闭（装配入口） |
-| `config/mod.rs` / `config/schema.rs` | 配置加载、运行时派生与校验 / 声明层字段表（统一生成 CLI、TOML、服务参数） |
-| `protocol/proxy.rs` | 兼容门面：仅 re-export `handle_client` / `handle_client_with_addr` |
-| `protocol/dispatch.rs` | 请求编排：读头 → 分类 → 认证 → 分流 |
+| `config/mod.rs` / `config/schema.rs` / `config/tests.rs` | 配置加载、运行时派生与校验 / 声明层字段表（统一生成 CLI、TOML、服务参数）/ 配置层单测 |
+| `protocol/proxy.rs` | 对外兼容门面：仅 re-export `handle_client` / `handle_client_with_addr`（crate 内部直接引用 `dispatch`） |
+| `protocol/dispatch.rs` | 请求编排：读头 → 分类（同时解析出转发目标，全链路只解析一次）→ 认证 → 分流 |
 | `protocol/request.rs` | 请求头读取与完整性判定（`Complete` / `Incomplete` / `Overflow`） |
 | `protocol/connect.rs` | CONNECT 隧道：建连、200 应答、双向转发、502 |
 | `protocol/classic.rs` | 经典代理转发流水线（建头 → 请求体 → 响应回传），编排取自 `relay` 的共享原语 |
@@ -270,7 +270,7 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 | `protocol/http_response.rs` | 代理自产响应（404 / 407 / 401 / 431 / 502 / 400 共用骨架，404/431 在此定义） |
 | `transport/tls.rs` | TLS 证书加载、自签回退、mtime 热重载 |
 | `transport/tls_client.rs` | 客户端 TLS 配置与握手：系统根证书 / `insecure` 跳过校验 |
-| `transport/proxy_protocol.rs` | PROXY Protocol v1/v2 解析、模式映射、真实地址解析（`PpPolicy`） |
+| `transport/proxy_protocol.rs` | PROXY Protocol v1/v2 解析、真实地址解析（`PpPolicy` 持 `Option<PpParseMode>`，不依赖 config） |
 | `transport/stream.rs` | `PrefixedStream`（PROXY 前缀回填 / CONNECT 提前读） |
 | `support/net.rs` | 上游连接（DNS/IPv4/IPv6）、`host:port` 解析、错误分级 |
 | `support/buffer_pool.rs` | 自适应缓冲区池 |

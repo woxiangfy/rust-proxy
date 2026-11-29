@@ -6,7 +6,7 @@
 pub mod auth;
 mod classic;
 mod connect;
-mod dispatch;
+pub(crate) mod dispatch;
 mod forward;
 pub mod http_body;
 pub mod http_response;

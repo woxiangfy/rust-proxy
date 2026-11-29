@@ -1,7 +1,12 @@
-//! 服务参数适配层：把 CLI 配置翻译成系统服务启动命令行
+//! 服务参数 → 服务进程 argv 的序列化
 //!
-//! [`ServiceArgs`] 的类型由声明层（`config::schema`）生成，只包含 CLI 字段；
+//! [`ServiceArgs`] 的类型由声明层（[`super::schema`]）生成，只包含 CLI 字段；
 //! `auth` 等仅 TOML 字段在类型上就不存在，因此密码在结构上不可能进入服务 argv。
+//!
+//! 放在 `config` 层而不是 `service` 层，是因为它只依赖 [`ServerRunArgs`] /
+//! [`ServiceArgs`] 两个配置类型，与平台、与 SCM/systemd 都没有关系。留在
+//! `service` 层会让"配置类型的方法写在别的模块里"成为先例，下一个人就会在
+//! `protocol` 里给 `config` 类型写 impl。
 //!
 //! 序列化规则（与安装命令行完全等价）：
 //! - 只写**显式指定**的项，不把安装时的默认值固化进服务定义；
@@ -14,7 +19,7 @@ use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::config::{ServerRunArgs, ServiceArgs};
+use super::{ServerRunArgs, ServiceArgs};
 
 /// 相对路径 → 绝对路径（不要求目标存在）
 ///

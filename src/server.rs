@@ -26,12 +26,12 @@ use tokio::task::JoinSet;
 
 use crate::config::{Args, AuthUser, ProxyProtocolMode};
 use crate::protocol::path_proxy::PathProxyConfig;
-use crate::protocol::proxy::{handle_client, handle_client_with_addr};
+use crate::protocol::dispatch::{handle_client, handle_client_with_addr};
 use crate::support::buffer_pool::BufferPool;
-use crate::transport::proxy_protocol::{resolve_real_addr, PpPolicy};
+use crate::transport::proxy_protocol::{resolve_real_addr, PpParseMode, PpPolicy};
 use crate::transport::tls::{
-    build_tls_reloader, generate_self_signed_reloader, handle_tls_reload, TlsReloader, TlsSource,
-    SELF_SIGNED_VALIDITY_YEARS, TLS_RELOAD_CHECK_INTERVAL_SECS,
+    build_tls_reloader, generate_self_signed_reloader, handle_tls_reload, CertFiles, TlsReloader,
+    TlsSource, SELF_SIGNED_VALIDITY_YEARS, TLS_RELOAD_CHECK_INTERVAL_SECS,
 };
 
 /// 最大并发连接数（HTTP + HTTPS 合计）
@@ -51,7 +51,11 @@ pub async fn run_server(args: &Args, shutdown_rx: Option<oneshot::Receiver<()>>)
     // config 层已确保：args.tls 为 Some ⟺ 用户显式指定了 https_port
     // 因此这里只需要决定：用用户证书还是回退到自签证书
     let tls_reloader = if let Some(tls) = &args.tls {
-        match build_tls_reloader(tls) {
+        let files = CertFiles {
+            cert: tls.cert_path.as_deref(),
+            key: tls.key_path.as_deref(),
+        };
+        match build_tls_reloader(files) {
             Ok(reloader) => Some(Arc::new(reloader)),
             Err(e) => {
                 // 用户已显式启用 HTTPS（https_port 已指定），cert/key 缺失或加载失败时，
@@ -219,6 +223,18 @@ pub async fn run_server_with_self_signed_tls(
     Ok(())
 }
 
+/// 配置层三态 → 解析层两态：`Disable` 就是"不解析"（`None`）
+///
+/// 这个映射放在装配层，好处是 `transport::proxy_protocol` 不必知道配置层的枚举，
+/// 也就不会出现"配置加了新变体、解析层悄悄按直连处理"的静默降级。
+fn pp_parse_mode(mode: ProxyProtocolMode) -> Option<PpParseMode> {
+    match mode {
+        ProxyProtocolMode::Disable => None,
+        ProxyProtocolMode::Auto => Some(PpParseMode::Auto),
+        ProxyProtocolMode::Require => Some(PpParseMode::Require),
+    }
+}
+
 /// 一次启动内不变的连接处理参数
 ///
 /// 这些值与具体连接无关（超时、缓冲池、认证表、路径前缀配置、PROXY 策略），
@@ -272,8 +288,8 @@ impl ConnContext {
             auth: args.auth.clone().map(Arc::from),
             path_proxy: Arc::new(path_proxy),
             pp_policy: PpPolicy {
-                http_mode: args.http_proxy_protocol,
-                https_mode: args.https_proxy_protocol,
+                http_mode: pp_parse_mode(args.http_proxy_protocol),
+                https_mode: pp_parse_mode(args.https_proxy_protocol),
                 trusted_ips: Arc::new(args.proxy_protocol_trusted_ips.clone()),
             },
         })
@@ -311,7 +327,7 @@ async fn accept_connections_dual(
     http_listener: Option<TcpListener>,
     https_listener: Option<(TcpListener, Arc<TlsReloader>)>,
     ctx: Arc<ConnContext>,
-    mut shutdown_rx: Option<oneshot::Receiver<()>>,
+    shutdown_rx: Option<oneshot::Receiver<()>>,
 ) {
     let mut join_set = JoinSet::new();
     // 并发连接信号量：超出上限的连接直接拒绝（关闭），防止 DoS
@@ -338,6 +354,20 @@ async fn accept_connections_dual(
         }
         _ => None,
     };
+
+    // 关停信号归一成一个 future：没有注入接收端时用一个永不就绪的 future 占位。
+    // 早先这里按「有 / 无 shutdown_rx」写了两份几乎相同的 select!，两条分支各自
+    // 演化过一次（新增 tls_tick、新增 join_next），维护时要改两遍。
+    let mut shutdown_rx = shutdown_rx;
+    let shutdown = async move {
+        match shutdown_rx.as_mut() {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(shutdown);
 
     loop {
         // 每轮循环根据启用的 listener 构造 accept future；
@@ -367,38 +397,21 @@ async fn accept_connections_dual(
         };
         tokio::pin!(http_accept, https_accept, tls_tick);
 
-        // HTTP/HTTPS 启用情况决定 select 分支是否参与（用条件守卫）
-
-        let result: Option<DualAccept> = if let Some(shutdown) = shutdown_rx.as_mut() {
-            tokio::select! {
-                res = &mut http_accept, if http_enabled => Some(DualAccept::Http(res)),
-                res = &mut https_accept, if https_enabled => {
-                    let (_, reloader) = https_listener.as_ref().expect("https_accept fired means https_listener exists");
-                    Some(DualAccept::Https(res, Arc::clone(reloader)))
-                }
-                _ = &mut tls_tick, if tick_enabled => {
-                    handle_tls_reload(https_reloader.as_ref().expect("tick fired means reloader exists"));
-                    None
-                }
-                _ = shutdown => {
-                    drain_joinset(&mut join_set).await;
-                    return;
-                }
-                _ = join_set.join_next(), if !join_set.is_empty() => None,
+        let result: Option<DualAccept> = tokio::select! {
+            res = &mut http_accept, if http_enabled => Some(DualAccept::Http(res)),
+            res = &mut https_accept, if https_enabled => {
+                let (_, reloader) = https_listener.as_ref().expect("https_accept fired means https_listener exists");
+                Some(DualAccept::Https(res, Arc::clone(reloader)))
             }
-        } else {
-            tokio::select! {
-                res = &mut http_accept, if http_enabled => Some(DualAccept::Http(res)),
-                res = &mut https_accept, if https_enabled => {
-                    let (_, reloader) = https_listener.as_ref().expect("https_accept fired means https_listener exists");
-                    Some(DualAccept::Https(res, Arc::clone(reloader)))
-                }
-                _ = &mut tls_tick, if tick_enabled => {
-                    handle_tls_reload(https_reloader.as_ref().expect("tick fired means reloader exists"));
-                    None
-                }
-                _ = join_set.join_next(), if !join_set.is_empty() => None,
+            _ = &mut tls_tick, if tick_enabled => {
+                handle_tls_reload(https_reloader.as_ref().expect("tick fired means reloader exists"));
+                None
             }
+            _ = &mut shutdown => {
+                drain_joinset(&mut join_set).await;
+                return;
+            }
+            _ = join_set.join_next(), if !join_set.is_empty() => None,
         };
 
         if let Some(da) = result {
@@ -457,8 +470,8 @@ fn dispatch_accept_result(
                 // 许可在任务整个生命周期内持有，结束后自动归还信号量
                 let _permit = permit;
                 match ctx.pp_policy.http_mode {
-                    ProxyProtocolMode::Disable => ctx.handle_plain_tcp(client).await,
-                    _ => process_http_client_pp(client, addr, &ctx).await,
+                    None => ctx.handle_plain_tcp(client).await,
+                    Some(mode) => process_http_client_pp(client, addr, mode, &ctx).await,
                 }
             });
         }
@@ -475,10 +488,10 @@ fn dispatch_accept_result(
                 // 许可在任务整个生命周期内持有，结束后自动归还信号量
                 let _permit = permit;
                 match ctx.pp_policy.https_mode {
-                    ProxyProtocolMode::Disable => {
-                        process_tls_client(client, addr, tls_reloader, &ctx).await
+                    None => process_tls_client(client, addr, tls_reloader, &ctx).await,
+                    Some(mode) => {
+                        process_tls_client_pp(client, addr, mode, tls_reloader, &ctx).await
                     }
-                    _ => process_tls_client_pp(client, addr, tls_reloader, &ctx).await,
                 }
             });
         }
@@ -493,15 +506,11 @@ fn dispatch_accept_result(
 async fn process_http_client_pp(
     client: tokio::net::TcpStream,
     fallback_addr: SocketAddr,
+    mode: PpParseMode,
     ctx: &ConnContext,
 ) {
-    let Some((real_addr, stream)) = resolve_real_addr(
-        client,
-        fallback_addr,
-        ctx.pp_policy.http_mode,
-        &ctx.pp_policy,
-    )
-    .await
+    let Some((real_addr, stream)) =
+        resolve_real_addr(client, fallback_addr, Some(mode), &ctx.pp_policy).await
     else {
         return; // 报文畸形，已记录日志
     };
@@ -521,16 +530,12 @@ async fn process_http_client_pp(
 async fn process_tls_client_pp(
     client: tokio::net::TcpStream,
     fallback_addr: SocketAddr,
+    mode: PpParseMode,
     tls_reloader: Arc<TlsReloader>,
     ctx: &ConnContext,
 ) {
-    let Some((real_addr, stream)) = resolve_real_addr(
-        client,
-        fallback_addr,
-        ctx.pp_policy.https_mode,
-        &ctx.pp_policy,
-    )
-    .await
+    let Some((real_addr, stream)) =
+        resolve_real_addr(client, fallback_addr, Some(mode), &ctx.pp_policy).await
     else {
         return; // 报文畸形，已记录日志
     };
@@ -589,6 +594,23 @@ async fn tls_handshake_and_dispatch<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 配置层三态必须无歧义地映射为解析层两态
+    ///
+    /// `Disable` 不能被"顺手"映射成 `Auto`：那会让本该直连的端口去读 6 字节 PROXY 头，
+    /// 表现为首包延迟甚至误判（`Auto` 会把普通 HTTP 首行读进来再回退）。
+    #[test]
+    fn test_pp_parse_mode_maps_disable_to_none() {
+        assert_eq!(pp_parse_mode(ProxyProtocolMode::Disable), None);
+        assert_eq!(
+            pp_parse_mode(ProxyProtocolMode::Auto),
+            Some(PpParseMode::Auto)
+        );
+        assert_eq!(
+            pp_parse_mode(ProxyProtocolMode::Require),
+            Some(PpParseMode::Require)
+        );
+    }
 
     #[test]
     fn test_conn_permit_exhaustion_rejects_connections() {

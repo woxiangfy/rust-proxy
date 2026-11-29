@@ -7,6 +7,9 @@
 //! - [`crate::protocol::classic`]：经典转发流水线
 //! - [`crate::protocol::relay`]：两条链路共用的转发原语与响应回传
 //!
-//! 保留本模块是为了让 `server.rs` 与 `lib.rs` 的既有引用保持可用。
+//! 本模块**只服务于对外兼容**：`lib.rs` 的 `pub use protocol::proxy` 让外部调用方
+//! （以及历史文档里的路径）继续可用。crate 内部已改为直接引用
+//! [`crate::protocol::dispatch`]，不再经过门面——内部走自己的兼容层会让"这个模块
+//! 到底还有没有用"永远说不清。
 
 pub use crate::protocol::dispatch::{handle_client, handle_client_with_addr};

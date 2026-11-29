@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::TlsConfig;
 
 /// TLS 证书热重载检查间隔（秒）
 pub(crate) const TLS_RELOAD_CHECK_INTERVAL_SECS: u64 = 3600;
@@ -150,10 +149,22 @@ impl TlsReloader {
     }
 }
 
-/// 根据 TlsConfig 创建 TlsReloader（仅支持用户证书路径，不做自动回退；回退由 `server` 处理）
-pub(crate) fn build_tls_reloader(tls: &TlsConfig) -> Result<TlsReloader> {
-    match (&tls.cert_path, &tls.key_path) {
-        (Some(cert), Some(key)) => TlsReloader::from_user_certs(cert.clone(), key.clone()),
+/// 用户证书来源：证书与私钥必须成对出现
+///
+/// 本层只认路径，不认配置结构：`TlsConfig` 里的 `https_port`、启用语义等属于装配
+/// 决策，由 `server` 层处理。这样 `transport` 不依赖 `config`，配置结构变化也不会
+/// 穿透到传输层。
+pub(crate) struct CertFiles<'a> {
+    pub cert: Option<&'a std::path::Path>,
+    pub key: Option<&'a std::path::Path>,
+}
+
+/// 用用户提供的证书创建 TlsReloader（不做自动回退；回退自签由 `server` 决定）
+pub(crate) fn build_tls_reloader(files: CertFiles<'_>) -> Result<TlsReloader> {
+    match (files.cert, files.key) {
+        (Some(cert), Some(key)) => {
+            TlsReloader::from_user_certs(cert.to_path_buf(), key.to_path_buf())
+        }
         _ => anyhow::bail!("TLS certificate and/or private key paths not configured"),
     }
 }

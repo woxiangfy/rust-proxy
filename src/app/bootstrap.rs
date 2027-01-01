@@ -135,6 +135,9 @@ fn spawn_shutdown_signal(runtime: &Runtime) -> Result<oneshot::Receiver<()>> {
     #[cfg(target_os = "linux")]
     {
         use tokio::signal::unix::{signal, SignalKind};
+        // 信号注册依赖 Tokio 的 I/O/信号驱动器，必须在运行时上下文内完成，
+        // 否则 reactor 尚未就绪会直接 panic（linux 前台/服务启动必现）。
+        let _guard = runtime.enter();
         let mut sigint = signal(SignalKind::interrupt()).context("无法注册 SIGINT 信号处理器")?;
         let mut sigterm = signal(SignalKind::terminate()).context("无法注册 SIGTERM 信号处理器")?;
         runtime.spawn(async move {
@@ -181,4 +184,21 @@ pub fn log_service_banner(args: &Args) {
 /// 服务停止横幅
 pub fn log_service_stopped() {
     log::info!("Rust Proxy Service stopped");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// 回归：在全新的运行时上下文之外注册 unix 关停信号曾触发
+    /// "there is no reactor running" panic（Linux 启动即崩溃）。
+    #[test]
+    fn spawn_shutdown_signal_outside_runtime_context_does_not_panic() {
+        let runtime = create_runtime(false).expect("创建单线程运行时");
+        let mut rx = spawn_shutdown_signal(&runtime).expect("注册关停信号");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
 }

@@ -4,7 +4,7 @@
 
 ## 一、项目概述
 
-- **项目名称**：rust-proxy（当前版本 0.2.12）
+- **项目名称**：rust-proxy（当前版本 0.2.13）
 - **核心定位**：轻量级 HTTP/HTTPS 代理服务器。支持 CONNECT 隧道、多用户 Basic 认证、HTTPS 代理接入（自签证书自动生成 + 证书热重载）、路径前缀直连模式（`/px/<绝对URL>`）、PROXY Protocol（nginx/HAProxy 后还原真实 IP），可安装为 Windows 服务 / Linux systemd 服务。
 - **技术栈**：Rust（edition 2021）· Tokio 异步运行时 · rustls 0.23（服务端/客户端统一 TLS，不链接 OpenSSL）· clap 4（CLI）· serde + toml（配置）· log + env_logger（日志）· service-manager / windows-service（系统服务）
 - **支持平台**：Windows、Linux（仅 systemd）。macOS、OpenRC、sysvinit、无 init 容器不在支持范围（服务模块在编译期拒绝其他平台）。

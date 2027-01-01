@@ -26,7 +26,7 @@
 
 > Agent 在验证修改、运行测试或构建前，优先使用以下标准命令：
 
-- **依赖与工具链**：`Cargo.lock` 纳入版本管理，CI 一律使用 `--locked`；本地需 stable 工具链 + C 编译器 + CMake（`aws-lc-sys` 构建依赖）
+- **依赖与工具链**：`Cargo.lock` 纳入版本管理，CI 一律使用 `--locked`；本地需 stable 工具链 + C/C++ 编译器（`aws-lc-sys` 非 FIPS 构建默认走 `cc` 构建路径，不依赖 CMake；Windows x86_64 缺 NASM 时用其自带预编译汇编对象）
 - **检查编译**：`cargo check --locked --all-targets`
 - **运行测试**：`cargo test --locked --no-fail-fast`
   - 仅单元测试：`cargo test --locked --lib`
@@ -55,13 +55,14 @@
 
 ### 4.3 测试规范
 
-- **目录隔离**：所有测试脚本及测试产物**必须**统一存放于根目录 `tests/` 下。测试夹具放 `tests/fixtures/`，临时目录用系统临时目录并在用例结束清理。
+- **目录隔离**：黑盒集成测试脚本与测试产物**必须**统一存放于根目录 `tests/` 下。测试夹具放 `tests/fixtures/`，临时目录用系统临时目录并在用例结束清理。模块内白盒单测（`#[cfg(test)] mod tests` 或同目录 `tests.rs`，`use super::*` 验证私有派生逻辑）随模块存放、不进 `tests/`：`tests/` 只能触及公开 API，搬运会迫使公开面为测试让步（如 `src/config/tests.rs`）。
+- **集成测试拆分形态**：`tests/` 下每个顶层 `.rs` 都是**独立测试二进制**（各自编译并链接共享夹具），故禁止按功能拆成多个顶层 `tests/*.rs`。触及拆分阈值（单文件 > 2000 行、或夹具区 > 500 行、或出现与现有夹具不重叠的第二套夹具群）时，采用「单入口 + 子模块」：保留 `tests/<name>.rs` 作入口，以 `mod` 引入 `tests/<name>/*.rs`，共享夹具放 `tests/<name>/common.rs`，二进制数与 CI 成本不增。
 - **零污染原则**：严禁在业务源码目录中生成测试日志、临时文件或中间产物（如已生成，任务结束前必须清理）。
 - **回归必补**：新增功能、核心逻辑变更或 Bug 修复，**必须**补充对应的单元测试或回归测试用例，且确保全部测试通过后再交付。
 
 ### 4.4 项目专属约定
 
-- **分层依赖方向（硬约束）**：`support ← transport ← protocol ← config`，装配层 `server / service / app` 依赖下层；`transport` 与 `protocol` **不得依赖 `config`**（证书只收路径、PROXY 只认自有枚举、认证用协议层自有 `Credentials`），配置解读与类型翻译一律在 `server` 装配层完成。新代码使用分层路径（`rust_proxy::protocol::...`），`protocol::proxy` 仅为对外兼容门面。
+- **分层依赖方向（硬约束）**：`support ← transport ← protocol ← config`，装配层 `server / service / app` 依赖下层；`transport` 与 `protocol` **不得依赖 `config`**（证书只收路径、PROXY 只认自有枚举、认证用协议层自有 `Credentials`），配置解读与类型翻译一律在 `server` 装配层完成。新代码使用分层路径（`crate::protocol::...` 等）。**公开面收敛**：lib.rs 仅 `pub` 真实外部消费者所需的模块（app / config / server / support / transport），其余 `pub(crate)`，顶层禁止 `pub use` 平铺别名（`tests/source_lints.rs` 守卫强制）；新增公开模块须先确认真实消费者并同步守卫白名单。
 - **配置声明唯一真源**：新增/修改配置项必须从 `src/config/schema.rs` 入手，由声明层统一生成 CLI、TOML 解析与服务参数；同步更新 `config.example.toml`、`README.md` 参数表，并更新 `tests/fixtures/config_golden/` 夹具。
 - **金标准不可静默漂移**：`tests/config_golden.rs` 冻结所有用户可见行为（CLI 名、help 文案、TOML 键、合并优先级、服务 argv、错误文案）。任何对外行为变更都必须显式重生成夹具并在变更记录中说明；除 `UPDATE_GOLDEN` 模式外夹具只读。
 - **源码巡检守卫**：禁止 `matches!(...);` 这类结果被丢弃的语句（`tests/source_lints.rs` 全仓扫描）。新增守卫测试须同时附带检测器自身的正反用例，防止误报导致被整体禁用。

@@ -4,16 +4,23 @@
 //! （写头 → 应答 `100 Continue` → 转发请求体，差异只有日志标签 [`RelayLink`]），
 //! 以及同一段「读上游 → 写客户端」循环（自适应缓冲、单次读单次写、不解析响应语义）
 //! 与结束契约 [`RelayOutcome`]。
-//! 各调用点只负责把 outcome 映射成日志级别与自身返回类型，映射规则统一为：
 //!
-//! | outcome | 日志 | 说明 |
+//! **响应侧的 outcome 映射刻意不做共享**：两条链路的拷贝范围与交付判定本就不同
+//! （classic 的循环覆盖整个响应含响应头；path_proxy 的头由 `response.rs` 单独读、
+//! 重写、写，循环只覆盖 body），同一变体在两边可以一边是异常诊断、一边是正常收尾。
+//! 各调用点自行映射，对照如下（改一侧时按此表同步另一侧，或确认差异仍然成立）：
+//!
+//! | outcome | classic（`classic::relay_response`） | path-proxy（`path_proxy::response`） |
 //! | --- | --- | --- |
-//! | `Completed` | 调用方的完成日志（debug，含缓冲大小） | 正常收尾 |
-//! | `ClientGone` | **不记 error** | 客户端断开，正常下载中断不得刷屏 |
-//! | `ClientStalled` | warn | 写客户端在 `timeout` 内毫无进展：对端已不可用 |
-//! | `UpstreamClosed` | debug | 上游未产生数据即关闭 |
-//! | `TimedOut` | warn | 读上游超时 |
-//! | `UpstreamError` | benign → debug / 其余 → warn | 是否影响响应由调用方决定 |
+//! | `Completed` | 不记，交回调用方；由调用方记完成 info | `ResponseDelivery::Completed`，调用方记完成 info |
+//! | `ClientGone` | 不记 | `ResponseDelivery::ClientGone`（调用方 debug） |
+//! | `ClientStalled` | warn | `ResponseDelivery::ClientStalled`（调用方 warn） |
+//! | `UpstreamClosed` | debug（零字节交付＝上游没回任何东西） | debug，并映射为 `Completed`（头已交付、body 为空） |
+//! | `TimedOut` | warn | `Err(TimedOut)`（调用方按响应错误 warn） |
+//! | `UpstreamError` | benign → debug / 其余 → warn | `Err(e)`（调用方 benign → debug / 其余 → warn） |
+//!
+//! 写客户端失败的归类已统一在 [`classify_client_write_error`]（按 `label` 分链路）；
+//! 其余部分等出现第 3 个 [`RelayOutcome`] 消费者时再考虑抽公共判级函数。
 //!
 //! 经典代理的编排在 [`crate::protocol::classic`]，本模块只提供它需要的原语。
 
@@ -29,6 +36,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 /// 响应拷贝结束原因（两条链路共用的统一契约）
+///
+/// 契约只统一「拷贝循环以什么状态结束」，**不统一**各链路对它的解释与交付判定：
+/// 两条链路的拷贝范围不同（见模块文档对照表），映射由各调用点各自负责。
 #[derive(Debug)]
 pub(super) enum RelayOutcome {
     /// 上游 EOF，且已向客户端写出至少一段数据：响应正常收尾
@@ -38,6 +48,10 @@ pub(super) enum RelayOutcome {
     /// 写客户端超时：对端在 `timeout` 内一个字节都没接受，已不再可用
     ClientStalled,
     /// 上游在写出任何数据前 EOF
+    ///
+    /// 交付含义取决于拷贝范围：classic 的循环包含响应头，零字节即「上游什么响应
+    /// 都没回」（异常诊断）；path_proxy 的头已由 `response.rs` 先写出，循环只覆盖
+    /// body，此处 EOF 表示「body 为空」，调用方视为正常收尾。
     UpstreamClosed,
     /// 读上游超时
     TimedOut,

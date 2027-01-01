@@ -3,15 +3,14 @@
 //! 本层只处理"如何理解并转发一个代理请求"，不监听端口、不做 TLS 握手；
 //! 接入与装配由 `crate::server` 负责。
 
-pub mod auth;
+pub(crate) mod auth;
 mod classic;
 mod connect;
 pub(crate) mod dispatch;
 mod forward;
-pub mod http_body;
-pub mod http_response;
-pub mod http_util;
-pub mod path_proxy;
-pub mod proxy;
+pub(crate) mod http_body;
+pub(crate) mod http_response;
+pub(crate) mod http_util;
+pub(crate) mod path_proxy;
 mod relay;
 mod request;

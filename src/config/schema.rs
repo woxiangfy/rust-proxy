@@ -82,11 +82,12 @@ macro_rules! merge_field {
 
 /// CLI 字段：字段名 + help 文案 + `clap` 属性
 ///
-/// 本宏只生成 `clap` 适配层（[`ServerRunArgs`]）与服务参数的**类型化视图**
-/// （[`ServiceArgs`]）；服务命令行的逐字段序列化在 `ServiceArgs::to_argv` 中手写，
-/// 顺序由服务命令格式决定，不由此声明生成。新增 CLI 字段时必须同步修改
-/// `ServiceArgs::from_run_args` 与 `to_argv`，遗漏会被 `service` 模块的逐字段
-/// round-trip 测试拦住。
+/// 本宏生成 `clap` 适配层（[`ServerRunArgs`]）、服务参数类型（[`ServiceArgs`]）
+/// 及其 `from_run_args` 构造与 `CLI_FIELDS` 字段清单；服务命令行的逐字段序列化
+/// 在 `ServiceArgs::to_argv` 中手写（含路径规范化、legacy 兼容等特例，见
+/// `config/service_argv.rs`）。新增 CLI 字段时只需同步 `to_argv` 一处：遗漏会被
+/// [`ServiceArgs::CLI_FIELDS`] 驱动的覆盖校验测试（本文件 `tests`）与 `service`
+/// 模块的 round-trip 测试双重拦住。
 macro_rules! config_schema {
     (
         server_doc = $server_doc:literal,
@@ -139,6 +140,36 @@ macro_rules! config_schema {
                     pub $cli: $ty,
                 )?
             )*
+        }
+
+        impl ServiceArgs {
+            /// CLI 字段名清单（声明层生成，供覆盖校验测试使用）
+            ///
+            /// clap 默认将字段名的 snake_case 转为 kebab-case 长参数名；若某字段
+            /// 显式指定了不同的 `long = "..."`，覆盖校验会失败，届时需把显式映射
+            /// 登记进校验逻辑，而不是依赖命名巧合。
+            #[cfg(test)]
+            pub(crate) const CLI_FIELDS: &[&str] = &[
+                $(
+                    $(
+                        stringify!($cli),
+                    )?
+                )*
+            ];
+
+            /// 从已解析的 CLI 参数构造服务参数（声明层生成，逐字段复制）
+            ///
+            /// 与 [`ServerRunArgs`] 的 CLI 分区字段完全同构，新增 CLI 字段自动
+            /// 纳入，不存在遗漏可能。
+            pub fn from_run_args(run_args: &ServerRunArgs) -> Self {
+                Self {
+                    $(
+                        $(
+                            $cli: run_args.$cli.clone(),
+                        )?
+                    )*
+                }
+            }
         }
 
         impl Config {
@@ -313,4 +344,74 @@ config_schema! {
 开启后重定向仍由本代理转发；关闭则原样透传上游 Location（客户端会直连上游）。"# },
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// clap 默认把字段名的 snake_case 转成 kebab-case 长参数名
+    fn expected_flag(field: &str) -> String {
+        format!("--{}", field.replace('_', "-"))
+    }
+
+    /// 服务 argv 覆盖校验：[`ServiceArgs::CLI_FIELDS`] 的每个字段都必须被
+    /// `to_argv` 序列化。
+    ///
+    /// 与 service 模块的 round-trip 测试互补：期望清单由声明层生成，不依赖
+    /// 测试里手抄的字面量——即使新增字段以默认值写进了测试，漏写 `to_argv`
+    /// 分支也会在这里失败。下方字面量仍逐字段列出（无 `..`），新增字段时
+    /// 编译器会强迫同步测试本身。
+    #[test]
+    fn test_to_argv_covers_every_cli_field() {
+        // config 必须指向真实存在的文件（to_argv 会 canonicalize）
+        let dir = std::env::temp_dir().join(format!(
+            "rust_proxy_schema_cover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "port = 8080\n").unwrap();
+
+        let base = ServiceArgs {
+            config: Some(cfg.clone()),
+            port: Some(8081),
+            log_file: Some(PathBuf::from("logs/proxy.log")),
+            timeout: Some(9),
+            log_level: Some(LogLevel::Debug),
+            multi_thread: true,
+            https_port: Some(9443),
+            tls_cert: Some(PathBuf::from("cert.pem")),
+            tls_key: Some(PathBuf::from("key.pem")),
+            proxy_protocol_mode: Some(ProxyProtocolMode::Require),
+            proxy_protocol: false,
+            proxy_protocol_trusted_ips: vec!["10.0.0.1".parse().unwrap()],
+            path_proxy_prefix: Some("px".into()),
+            path_proxy_insecure: true,
+        };
+
+        // 旧 `--proxy-protocol` 与 `--proxy-protocol-mode` 互斥（mode 优先，见
+        // to_argv 的 legacy 兼容逻辑），两组 argv 取并集覆盖两个字段。
+        let mut legacy = base.clone();
+        legacy.proxy_protocol_mode = None;
+        legacy.proxy_protocol = true;
+
+        let mut seen: Vec<String> = Vec::new();
+        for args in [&base, &legacy] {
+            for arg in args.to_argv().unwrap() {
+                seen.push(arg.to_string_lossy().into_owned());
+            }
+        }
+
+        for field in ServiceArgs::CLI_FIELDS {
+            let flag = expected_flag(field);
+            assert!(
+                seen.iter().any(|a| a == &flag),
+                "CLI 字段 `{field}`（{flag}）未被 `to_argv` 序列化"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -211,7 +211,9 @@ pub(crate) fn generate_self_signed_reloader() -> Result<TlsReloader> {
     let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_der_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid generated private key DER: {}", e))?;
 
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder_with_provider(super::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("Failed to select default TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .context("Failed to create rustls ServerConfig for self-signed certificate")?;
@@ -273,7 +275,9 @@ fn build_tls_acceptor_from_raw(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<TlsAcceptor> {
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder_with_provider(super::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("Failed to select default TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .context("Failed to create rustls ServerConfig (invalid cert/key pair)")?;

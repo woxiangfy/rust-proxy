@@ -143,6 +143,139 @@ fn no_bare_matches_in_statement_position() {
     );
 }
 
+/// 从 lib.rs 文本中提取顶层 `pub mod` 声明的模块名
+///
+/// 只匹配语句位置的 `pub mod name;`（允许前导空白），`pub(crate) mod`、
+/// 文档注释（`//!` 行首）与字符串字面量中的内容都不会命中。
+fn pub_mods_in_text(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("pub mod ")?
+                .trim_end()
+                .strip_suffix(';')?
+                .trim()
+                .to_string()
+                .into()
+        })
+        .collect()
+}
+
+/// 从 lib.rs 文本中提取顶层 `pub use` re-export 行
+///
+/// 语句位置逐行匹配即可：lib.rs 的 re-export 均为单行书写，格式由 rustfmt 保证。
+fn pub_uses_in_text(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("pub use "))
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+/// lib.rs 的公开面守卫：`pub mod` 只允许真实外部消费者所需的模块，
+/// 顶层一律不得出现 `pub use` 平铺别名
+///
+/// 背景（2027-01-01）：本 crate 定位为纯二进制应用，库 crate 只服务 `main.rs`
+/// 与 `tests/` 集成测试。历史上 8 个模块全 `pub` 并平铺了 10 条顶层别名
+/// （`protocol::{path_proxy, proxy}`、`support::*`、`transport::*` 等），把
+/// `BufferPool`、`RollingWriter` 等内部实现细节变成无人使用的长期兼容承诺，
+/// 已全部收敛/移除。新增公开模块属于 API 决策，必须在 lib.rs 显式评估后
+/// 同步更新本白名单，而不是顺手加一行 `pub mod`。
+///
+/// 白名单与真实消费者的对应关系：
+/// - `app`：`main.rs` 的唯一入口
+/// - `config`：CLI/TOML 配置模型（`config_golden` / `e2e` 使用）
+/// - `server`：`run_server*` 启动入口（`config_golden` / `e2e` 使用）
+/// - `support`：`logging::LogLevel` 被 `config` 公开 re-export，pub 模块不能
+///   re-export pub(crate) 项，因此必须保持 pub
+/// - `transport`：`tls_client::connect_tls` 供 e2e 直连自签 TLS 上游
+#[test]
+fn lib_public_surface_is_minimal() {
+    let lib_rs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src").join("lib.rs");
+    let text = std::fs::read_to_string(&lib_rs)
+        .unwrap_or_else(|e| panic!("读取 {} 失败：{e}", lib_rs.display()));
+
+    // 守卫自身的健全性：解析不到任何模块声明说明 lib.rs 结构变了，必须显式失败
+    let mods = pub_mods_in_text(&text);
+    assert!(
+        !mods.is_empty(),
+        "lib.rs 中解析不到任何 `pub mod` 声明，公开面守卫已失效，需要按新结构重写"
+    );
+
+    let mut expected = vec![
+        "app".to_string(),
+        "config".to_string(),
+        "server".to_string(),
+        "support".to_string(),
+        "transport".to_string(),
+    ];
+    expected.sort_unstable();
+    let mut actual = mods.clone();
+    actual.sort_unstable();
+
+    assert_eq!(
+        actual, expected,
+        "lib.rs 的 `pub mod` 白名单不匹配。公开面按\"实际外部消费者\"收敛，新增公开模块前请先：\n\
+         1) 确认存在真实的 bin/tests 消费者；2) 在 lib.rs 模块文档中登记用途；\n\
+         3) 同步更新本用例的 expected 白名单与 docs/changes 变更记录。"
+    );
+
+    let uses = pub_uses_in_text(&text);
+    assert!(
+        uses.is_empty(),
+        "lib.rs 顶层不得出现 `pub use` 平铺别名（历史教训：无消费者的别名会把内部实现细节\n\
+         变成长期兼容承诺）。确需对外暴露某模块条目时，直接将该模块声明为 `pub` 并写明消费者。\n\
+         发现违规：\n{}",
+        uses.join("\n")
+    );
+}
+
+/// 检测器自身的单测：既不能漏掉违规，也不能把 `pub(crate)` 误判成 `pub`
+#[cfg(test)]
+mod public_surface_detector_self_test {
+    use super::{pub_mods_in_text, pub_uses_in_text};
+
+    const GOOD: &str = "\
+//! 库入口
+pub mod app;
+pub mod config;
+pub(crate) mod protocol;
+pub(crate) mod service;
+";
+
+    #[test]
+    fn extracts_only_pub_mods() {
+        // `pub(crate) mod` 与文档注释都不算公开模块
+        assert_eq!(pub_mods_in_text(GOOD), vec!["app", "config"]);
+    }
+
+    #[test]
+    fn flags_extra_pub_mod() {
+        let text = format!("{GOOD}pub mod client;\n");
+        assert_eq!(pub_mods_in_text(&text), vec!["app", "config", "client"]);
+    }
+
+    #[test]
+    fn flags_flat_alias_pub_use() {
+        let src = "pub use protocol::{path_proxy, proxy};\npub use support::{buffer_pool};\n";
+        assert_eq!(pub_uses_in_text(src).len(), 2);
+    }
+
+    #[test]
+    fn allows_pub_crate_use() {
+        // `pub(crate) use` 是 crate 内部接线，不属于公开面，不得误报
+        let src = "pub(crate) use schema::{Config, ServerRunArgs};\n";
+        assert!(pub_uses_in_text(src).is_empty());
+    }
+
+    #[test]
+    fn ignores_pub_use_in_doc_comment() {
+        let src = "//! 历史上这里平铺过 `pub use protocol::proxy` 别名。\npub mod app;\n";
+        assert_eq!(pub_mods_in_text(src), vec!["app"]);
+        assert!(pub_uses_in_text(src).is_empty());
+    }
+}
+
+
 /// 检测器自身的单测：既不能漏掉"空语句"，也不能误报合法写法
 ///
 /// 没有这组用例的话，巡检脚本写错（比如匹配到 `assert!` 的实参）会把整仓的

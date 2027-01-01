@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{ServerRunArgs, ServiceArgs};
+use super::ServiceArgs;
 
 /// 相对路径 → 绝对路径（不要求目标存在）
 ///
@@ -46,33 +46,13 @@ fn push_pair(args: &mut Vec<OsString>, flag: &str, value: impl std::fmt::Display
 }
 
 impl ServiceArgs {
-    /// 从已解析的 CLI 参数构造服务参数
-    ///
-    /// 逐字段显式复制而不是 `Default` 兜底：声明层新增 CLI 字段时，这里会因
-    /// 结构体初始化缺少字段而编译失败，从而强迫适配层同步。
-    pub fn from_run_args(run_args: &ServerRunArgs) -> Self {
-        Self {
-            config: run_args.config.clone(),
-            port: run_args.port,
-            log_file: run_args.log_file.clone(),
-            timeout: run_args.timeout,
-            log_level: run_args.log_level,
-            multi_thread: run_args.multi_thread,
-            https_port: run_args.https_port,
-            tls_cert: run_args.tls_cert.clone(),
-            tls_key: run_args.tls_key.clone(),
-            proxy_protocol_mode: run_args.proxy_protocol_mode,
-            proxy_protocol: run_args.proxy_protocol,
-            proxy_protocol_trusted_ips: run_args.proxy_protocol_trusted_ips.clone(),
-            path_proxy_prefix: run_args.path_proxy_prefix.clone(),
-            path_proxy_insecure: run_args.path_proxy_insecure,
-        }
-    }
-
     /// 生成服务进程的完整 argv（含 `--run-as-service`）
     ///
-    /// 参数顺序被金标准快照固定（`tests/fixtures/config_golden/service_argv.txt`），
-    /// 不要在无行为变更理由时调整顺序。
+    /// 构造方向（`from_run_args`）由声明层生成；本方法因含路径规范化、legacy
+    /// 兼容等特例而保留手写。参数顺序被金标准快照固定
+    /// （`tests/fixtures/config_golden/service_argv.txt`），不要在无行为变更理由时
+    /// 调整顺序；新增 CLI 字段遗漏序列化会被 `schema::tests` 的
+    /// `CLI_FIELDS` 覆盖校验测试拦截。
     pub fn to_argv(&self) -> Result<Vec<OsString>> {
         let mut args = vec![OsString::from("--run-as-service")];
 

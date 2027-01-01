@@ -79,6 +79,15 @@ fn service_label() -> ServiceLabel {
 }
 
 /// 平台原生 manager（uninstall / start / stop / status 共用）
+///
+/// 平台契约要求 Linux 只用 systemd，不能走 `<dyn ServiceManager>::native()` 探测
+/// （在容器或非 systemd 发行版会悄悄退化成 sysv/OpenRC）；Windows 仍用 native SCM。
+#[cfg(target_os = "linux")]
+fn native_manager() -> Result<Box<dyn ServiceManager>> {
+    Ok(Box::new(service_manager::SystemdServiceManager::system()))
+}
+
+#[cfg(windows)]
 fn native_manager() -> Result<Box<dyn ServiceManager>> {
     <dyn ServiceManager>::native().context("Failed to detect service management platform")
 }

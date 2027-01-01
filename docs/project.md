@@ -134,8 +134,8 @@ config      mod（模型与运行时派生）/ schema（声明层唯一真源）
 装配与外围  server（startup / conn / accept）/ service / client / app / app::bootstrap
 ```
 
-- `lib.rs` 暴露全部能力为 `pub mod`，集成测试可直接起真实代理；`main.rs` 仅为薄壳。
-- `protocol::proxy` 只作为对外兼容门面 re-export，crate 内部一律直接引用 `protocol::dispatch`。
+- `lib.rs` 的公开面按"实际外部消费者"收敛：`pub` 仅保留 `app`（bin 入口）、`config`（配置模型）、`server`（`run_server*` 启动入口）、`support`（`logging::LogLevel` 被 config 公开 re-export，模块须 pub）与 `transport`（`tls_client::connect_tls` 供 e2e 直连自签 TLS 上游）；`protocol`、`service`、`client`、`support::{buffer_pool, net}` 及 transport 其余子模块均为 `pub(crate)`。`main.rs` 仅为薄壳。
+- 顶层不得出现 `pub use` 平铺别名，`tests/source_lints.rs` 的 `lib_public_surface_is_minimal` 守卫强制执行；新增公开模块须先确认真实消费者，并同步更新守卫白名单与 lib.rs 模块文档。
 - 配置结构到各层自有类型的翻译集中在 `server` 装配层（如 `config::AuthUser` → `auth::Credentials`、`ProxyProtocolMode` → `PpParseMode`）。
 
 ### 5.2 启动与连接流程
@@ -165,12 +165,11 @@ app::run
 | `server/accept.rs` | accept 主循环、4096 并发上限、优雅关闭与任务回收 |
 | `config/mod.rs` / `config/schema.rs` / `config/tests.rs` | 配置加载、运行时派生与校验 / 声明层字段表（统一生成 CLI、TOML、服务参数）/ 配置层单测 |
 | `config/service_argv.rs` | 服务安装参数与 argv 序列化/反序列化 |
-| `protocol/proxy.rs` | 对外兼容门面：仅 re-export `handle_client` / `handle_client_with_addr` |
 | `protocol/dispatch.rs` | 请求编排：读头 → 分类（同时解析转发目标）→ 认证 → 分流 |
 | `protocol/request.rs` | 请求头读取与完整性判定（`Complete` / `Incomplete` / `Overflow`） |
 | `protocol/connect.rs` | CONNECT 隧道：建连、200 应答、双向转发、502 |
 | `protocol/classic.rs` | 经典代理转发流水线（建头 → 请求体 → 响应回传） |
-| `protocol/relay.rs` | 两条链路共用的转发原语：上游请求发送、请求体转发、响应拷贝循环与 `RelayOutcome` |
+| `protocol/relay.rs` | 两条链路共用的转发原语：上游请求发送、请求体转发、响应拷贝循环与 `RelayOutcome`（outcome 的日志/交付映射由各链路自行处理，对照表见模块文档） |
 | `protocol/forward.rs` | 转发目标解析（IPv6 双表示）与上游建头（经典 / 路径前缀共用） |
 | `protocol/path_proxy.rs` | 路径前缀模式：前缀匹配、配置校验与请求编排（门面） |
 | `protocol/path_proxy/upstream.rs` | 路径前缀模式：上游连接建立（http / https TLS） |
@@ -193,8 +192,8 @@ app::run
 
 | 测试资产 | 覆盖内容 | 约束 |
 | --- | --- | --- |
-| 各模块 `#[cfg(test)]` 单元测试 | 分帧、分类、认证、配置合并、日志滚动、缓冲区池、服务参数等 | 不写业务源码目录产物 |
-| `tests/e2e.rs` | 18 类端到端主链路：反扫描、认证、CONNECT、路径代理、PROXY Protocol、TLS、chunked、502/431/400、Host 重写、截断请求头、逐跳头等 | 仅 loopback，不依赖外网；IO 超时 5s |
+| 各模块 `#[cfg(test)]` 单元测试 | 分帧、分类、认证、配置合并、日志滚动、缓冲区池、服务参数等 | 不写业务源码目录产物；白盒单测随模块存放（可独立 `tests.rs`），不进 `tests/` |
+| `tests/e2e.rs` | 18 类端到端主链路：反扫描、认证、CONNECT、路径代理、PROXY Protocol、TLS、chunked、502/431/400、Host 重写、截断请求头、逐跳头等 | 仅 loopback，不依赖外网；IO 超时 5s；拆分须用「单入口 + `tests/e2e/*.rs` 子模块 + `common.rs` 夹具」，禁止拆成多个顶层 `tests/*.rs`（各自成为独立测试二进制） |
 | `tests/config_golden.rs` + `tests/fixtures/config_golden/` | CLI/TOML 合并矩阵、Args 全字段、help 逐字文本、未知键错误、端口校验与自签回退 | 除 `UPDATE_GOLDEN=1` 外只读夹具 |
 | `tests/source_lints.rs` | 全仓扫描丢弃结果的 `matches!` 语句，附带检测器正反自测 | 与 `cargo test` 一起执行 |
 
@@ -211,7 +210,7 @@ CI（`.github/workflows/ci.yml`）在 Windows 与 Linux 上执行四道门：
 - 上游 `Set-Cookie` 的 `Domain` 与代理域名不符，Cookie 通常不会保存。
 - 自签证书不参与热重载（无外部源文件可监听）；用户证书热重载检查周期为 1 小时。
 - 系统服务仅覆盖 Windows 与 Linux systemd；其他平台仅支持前台运行（编译期拒绝服务模块）。
-- 构建依赖 C 编译器与 CMake（rustls 默认 `aws-lc-rs` 的 `aws-lc-sys` 构建需要）。
+- 构建依赖 C/C++ 编译器：rustls 默认 `aws-lc-rs` 的 `aws-lc-sys` 非 FIPS 构建默认走 `cc` 构建路径（预生成绑定 + Windows 预编译汇编对象），不依赖 CMake / NASM；仅在启用 FIPS、`bindgen` 或 `NO_ASM` 等可选回退路径时才需要 CMake。
 
 ## 8. 相关文档
 

@@ -78,7 +78,7 @@ pub fn run_with_cli(cli: Cli) -> Result<()> {
 /// 程序主入口
 ///
 /// 先检测是否以服务模式启动（`--run-as-service`）：系统服务环境下无法使用 clap
-/// 解析参数（缺少终端 / 参数由服务管理器注入），因此优先交给 [`service::run_as_service`]。
+/// 解析参数（缺少终端 / 参数由服务管理器注入），因此优先交给 `service::run_as_service`。
 /// 其余情况解析命令行后交给 [`run_with_cli`]。
 pub fn run() -> Result<()> {
     if std::env::args().any(|a| a == "--run-as-service") {

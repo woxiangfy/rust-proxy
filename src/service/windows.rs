@@ -210,10 +210,10 @@ fn handle_control(control: ServiceControl) -> ServiceControlHandlerResult {
                     "shutdown"
                 }
             );
-            if let Ok(mut tx) = SHUTDOWN_TX.lock() {
-                if let Some(sender) = tx.take() {
-                    let _ = sender.send(());
-                }
+            // 与 `run_service` 一致：锁 poison 时仍取出信号，避免 Stop 被静默吞掉
+            let mut tx = SHUTDOWN_TX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = tx.take() {
+                let _ = sender.send(());
             }
             ServiceControlHandlerResult::NoError
         }

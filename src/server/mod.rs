@@ -16,8 +16,8 @@
 //! | `conn.rs` | 连接期参数 `ConnContext`、PROXY 解析、TLS 握手与分派 |
 //! | `accept.rs` | accept 主循环、并发上限、优雅关闭与任务回收 |
 //!
-//! 证书体系与热重载仍在 [`crate::transport::tls`]，PROXY Protocol 解析仍在
-//! [`crate::transport::proxy_protocol`]；本模块只做装配。
+//! 证书体系与热重载仍在 `crate::transport::tls`，PROXY Protocol 解析仍在
+//! `crate::transport::proxy_protocol`；本模块只做装配。
 //!
 //! TLS 启用语义见 `startup.rs` 的模块文档（严格：显式 `https_port` 才启用）。
 

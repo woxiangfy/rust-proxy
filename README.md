@@ -229,4 +229,4 @@ openssl rsa -in key.pem -check -noout     # 验证私钥
 
 完整模块职责表、分层依赖图与请求流程见 [`docs/project.md`](docs/project.md)。
 
-**构建依赖**：rustls 默认 crypto provider（`aws-lc-rs`）含 C/汇编实现，本地构建需要 C 编译器与 CMake；Linux 构建与测试由 GitHub Actions CI 覆盖。服务端/客户端统一使用 rustls，不再依赖 `native-tls` 与 OpenSSL 工具链。
+**构建依赖**：rustls 默认 crypto provider（`aws-lc-rs`）含 C/汇编实现，本地构建只需 C/C++ 编译器（非 FIPS 构建不依赖 CMake；Windows x86_64 未装 NASM 时自动使用其自带的预编译汇编对象）；Linux 构建与测试由 GitHub Actions CI 覆盖。服务端/客户端统一使用 rustls，不再依赖 `native-tls` 与 OpenSSL 工具链。

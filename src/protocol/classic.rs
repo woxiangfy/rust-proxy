@@ -22,25 +22,29 @@ use log::{debug, error, info, warn};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 
-/// 读上游响应并原样转发给客户端
+/// 读上游响应并原样转发给客户端，返回拷贝结束原因
 ///
 /// 拷贝缓冲自适应（8KB 起步，长传输 / 大 body 翻倍到 256KB）：一次读 + 一次写，
 /// 中间不做额外分配，也不解析响应语义（代理不关心内容）。
-async fn relay_response<S>(
+///
+/// 返回值交回调用方判定交付结果：只有 [`RelayOutcome::Completed`] 才允许记「完成」，
+/// 客户端断开 / 读超时 / 上游异常都已在下方按级别记录，不得再被当成正常收尾。
+async fn relay_response<S, T>(
     client: &mut S,
-    upstream: &mut TcpStream,
+    upstream: &mut T,
     target: &ForwardTarget<'_>,
     timeout: Duration,
-) where
+) -> RelayOutcome
+where
     S: AsyncWrite + Unpin,
+    T: AsyncRead + Unpin,
 {
     let (outcome, copy_bytes) =
         copy_upstream_to_client(client, upstream, timeout, RELAY_LINK).await;
 
-    match outcome {
-        // 正常收尾：完成日志在下方统一输出
+    match &outcome {
+        // 正常收尾：完成日志由调用方在判定为 Completed 后输出
         RelayOutcome::Completed => {}
         // 客户端断开：不记 error，避免正常下载中断刷屏
         RelayOutcome::ClientGone => {}
@@ -61,7 +65,7 @@ async fn relay_response<S>(
             warn!("Response from {}:{} timed out", target.connect_host, target.port);
         }
         RelayOutcome::UpstreamError(e) => {
-            if is_benign_close_error(&e) {
+            if is_benign_close_error(e) {
                 debug!("Read from {}:{} ended: {}", target.connect_host, target.port, e);
             } else {
                 warn!("Error reading from {}:{}: {}", target.connect_host, target.port, e);
@@ -75,6 +79,8 @@ async fn relay_response<S>(
         target.port,
         copy_bytes / 1024
     );
+
+    outcome
 }
 
 /// 日志标签：`relay` 的类型别名只接受 `&'static str`，标签由链路自己声明
@@ -178,9 +184,13 @@ pub(super) async fn handle_http_request_generic<S>(
         Err(SendRequestError::Client) => return,
     }
 
-    relay_response(&mut client, &mut upstream, &target, timeout_duration).await;
+    let outcome = relay_response(&mut client, &mut upstream, &target, timeout_duration).await;
 
-    info!("Request completed: {} {}", target.method, target.url);
+    // 只有正常收尾才记「完成」：客户端断开 / 读超时 / 上游异常已在 relay_response 内
+    // 按各自级别记录，这里再补一条 info 会把未交付的请求记成成功
+    if matches!(outcome, RelayOutcome::Completed) {
+        info!("Request completed: {} {}", target.method, target.url);
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +247,67 @@ mod tests {
             !String::from_utf8_lossy(&resp).contains("Server:"),
             "错误响应不得暴露指纹头"
         );
+    }
+
+    fn forward_target<'a>(raw: &'a str) -> ForwardTarget<'a> {
+        let parsed = url::Url::parse(raw).unwrap();
+        ForwardTarget::from_url("GET", raw, &parsed).unwrap()
+    }
+
+    /// 正常收尾：必须交回 `Completed`，响应字节原样写给客户端
+    #[tokio::test]
+    async fn test_relay_response_reports_completed_on_normal_delivery() {
+        let mut client: Vec<u8> = Vec::new();
+        let mut upstream: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let target = forward_target("http://example.com/");
+
+        let outcome =
+            relay_response(&mut client, &mut upstream, &target, Duration::from_millis(200)).await;
+
+        assert!(
+            matches!(outcome, RelayOutcome::Completed),
+            "上游正常 EOF 必须交回 Completed，实际：{:?}",
+            outcome
+        );
+        assert_eq!(client, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    }
+
+    /// 客户端已断开：必须交回 `ClientGone`，调用方据此不得记「完成」
+    ///
+    /// 回归点：此前 `relay_response` 返回 `()`，调用方无条件 `info!("Request completed")`，
+    /// 客户端中途断开也会留下完成日志（与 path_proxy 曾修掉的「断开记成 completed」同型）。
+    #[tokio::test]
+    async fn test_relay_response_reports_client_gone_when_client_disconnected() {
+        let (mut client, client_peer) = tokio::io::duplex(64);
+        drop(client_peer);
+        let mut upstream: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nok";
+        let target = forward_target("http://example.com/");
+
+        let outcome =
+            relay_response(&mut client, &mut upstream, &target, Duration::from_millis(200)).await;
+
+        assert!(
+            matches!(outcome, RelayOutcome::ClientGone),
+            "客户端已断开不得报正常完成，实际：{:?}",
+            outcome
+        );
+    }
+
+    /// 上游零字节即关闭：`Completed` 之外同样不得记「完成」的情形
+    #[tokio::test]
+    async fn test_relay_response_reports_upstream_closed_without_bytes() {
+        let mut client: Vec<u8> = Vec::new();
+        let mut upstream: &[u8] = b"";
+        let target = forward_target("http://example.com/");
+
+        let outcome =
+            relay_response(&mut client, &mut upstream, &target, Duration::from_millis(200)).await;
+
+        assert!(
+            matches!(outcome, RelayOutcome::UpstreamClosed),
+            "上游零字节 EOF 必须交回 UpstreamClosed，实际：{:?}",
+            outcome
+        );
+        assert!(client.is_empty(), "没有任何字节可写给客户端");
     }
 }

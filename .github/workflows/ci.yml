@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# 同一分支/PR 连续推送时取消旧跑：避免排队把已过期的提交全量跑完，浪费 Actions 配额
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ${{ matrix.runner }}
@@ -28,7 +33,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ env.ImageOS }}
+          # 原先的 env.ImageOS 在 workflow 中未定义，实际退化成了 windows- / linux-；
+          # 矩阵两平台已由 runner.os 区分，直接以 target 作 key 即可
+          key: ${{ matrix.target }}
 
       - name: Cargo check
         run: cargo check --locked --all-targets

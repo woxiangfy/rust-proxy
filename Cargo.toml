@@ -11,29 +11,42 @@ codegen-units = 1
 panic = "abort"
 
 [dependencies]
-tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync", "signal"] }
+tokio = { version = "1.55", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "macros", "sync", "signal"] }
 log = "0.4"
-env_logger = "0.11"
+# 日志走自定义格式（本地时间）、无 ANSI 色彩、不经 RUST_LOG 文本过滤，
+# 关闭默认 feature 可去掉 jiff / regex / anstream 依赖链
+env_logger = { version = "0.11", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
-toml = "1.2"
+# 仅使用 `from_str` 解析配置，不需要 `display`（toml_writer）序列化支持
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 anyhow = "1.0"
+# 保留 url 而非自写解析：rewrite_location 依赖 Url::join 的 RFC 3986 相对引用解析，
+# dispatch / 路径转发依赖其 WHATWG 规范化（IDNA、dot-segment、IPv4 归一、IPv6 方括号）。
+# 经 idna 引入的 ICU 链（独占 29 个传递依赖、release 体积约 +217KB、冷编译约 +10s）是
+# 已评估并接受的代价；运行时 ASCII 域名走 IDNA 快速路径不触发 ICU。勿在依赖精简中替换。
 url = "2.5"
 base64 = "0.23"
 
+# 密码学后端固定为 rustls 默认的 aws-lc-rs，不改为 ring：
+# 1) aws-lc-sys 非 FIPS 构建默认走 cc 路径（预生成绑定 + Windows 预编译汇编对象），
+#    并不依赖 CMake，去掉 CMake 不构成改用 ring 的理由；
+# 2) aws-lc-rs provider 默认提供后量子混合密钥交换 X25519MLKEM768，ring 无 ML-KEM，换用即失去。
 tokio-rustls = "0.26"
 rustls = "0.23"
 # 客户端 TLS（自检客户端 / 路径模式上游）统一走 rustls，根证书取自系统信任库
 rustls-native-certs = "0.8"
 rustls-pemfile = "2.2"
-rcgen = "0.14"
+# 复用 rustls 已启用的 aws-lc-rs 后端，显式关闭默认的 ring 后端，避免同时编译两套密码学实现；
+# 证书只经 DER 进出 rustls，不需要 rcgen 的 `pem` 序列化能力
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 # `local-offset`：日志时间戳需要本地时区（跨平台实现由 crate 负责，避免自写 FFI）
 time = { version = "0.3", features = ["local-offset"] }
 service-manager = "0.11"
 
 [dev-dependencies]
 # `test-util`：慢速头用例需要 `tokio::time::pause()` 虚拟时钟，避免测试真实等待
-tokio = { version = "1.54", features = ["test-util"] }
+tokio = { version = "1.55", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

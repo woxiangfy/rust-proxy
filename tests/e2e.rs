@@ -124,7 +124,7 @@ async fn spawn_tls_proxy(args: Args) -> Proxy {
 /// 这里显式用 insecure 分支以接受 `tls::self_signed` 生成的测试证书。
 async fn connect_tls(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
     let tcp = TcpStream::connect(addr).await.expect("connect tls proxy");
-    rust_proxy::tls_client::connect_tls(tcp, "localhost", true, IO_TIMEOUT)
+    rust_proxy::transport::tls_client::connect_tls(tcp, "localhost", true, IO_TIMEOUT)
         .await
         .expect("tls handshake failed")
 }

@@ -1,13 +1,24 @@
 //! rust-proxy 库入口
 //!
-//! 二进制（`src/main.rs`）只是本库的一层壳，因此所有能力都在这里以 `pub mod`
-//! 暴露。这样做的收益：
+//! 二进制（`src/main.rs`）只是本库的一层壳，因此把实现放进库 crate。这样做的收益：
 //! - `tests/` 下的集成测试可以 `use rust_proxy::server::run_server_with_listener`
 //!   起真实代理做端到端验证，不必复制一份启动逻辑；
 //! - 模块可见性显式化（原先全部是 bin 私有的 `mod`，无法被任何外部测试引用）；
 //! - `main.rs` 收敛到个位数行，入口与编排（[`app`]）分离。
 //!
-//! 目录分层（自底向上，箭头方向即依赖方向，无反向引用）：
+//! ## 公开 API 策略（2027-01-01 起）
+//!
+//! 本 crate 定位为**纯二进制应用**，库 crate 只服务两类消费者：`main.rs` 入口与
+//! `tests/` 集成测试。公开面按"实际外部消费者"收敛到最小：
+//!
+//! - **`pub`**：[`app`]（bin 入口与启动编排）、[`config`]（CLI/TOML 配置模型）、
+//!   [`server`]（`run_server*` 系列启动入口，e2e 测试使用）、`support::logging`
+//!   （[`config::LogLevel`] 的定义所在，被 config 公开 re-export）、
+//!   `transport::tls_client`（e2e 测试直连自签 TLS 上游用到的 `connect_tls`）；
+//! - **`pub(crate)`**：`protocol`、`service`、`client`，以及 `support::{buffer_pool,
+//!   net}` 与 transport 其余子模块 —— 这些只有 crate 内部分层依赖，不构成对外承诺。
+//!
+//! ## 目录分层（自底向上，箭头方向即依赖方向，无反向引用）
 //!
 //! ```text
 //! 支撑层 support：buffer_pool  logging  net
@@ -31,7 +42,7 @@
 //!   server        → protocol, transport, support, config（监听、分派、优雅关闭；
 //!                   三态配置在这里翻译成各层的自有类型。目录按启动阶段拆：
 //!                   startup 证书/绑定/横幅、conn 连接期上下文、accept 主循环）
-//!   service       → config, app::bootstrap, server（系统服务安装与管理，
+//!   service       → config, app::bootstrap（系统服务安装与管理，经 Startup 间接用 server；
 //!                   仅 Windows SCM / Linux systemd，其他平台编译期拒绝）
 //!   client        → support::net, transport::tls_client（`test-proxy` 自检客户端）
 //!   app           → 以上全部 + clap 分派
@@ -39,22 +50,18 @@
 //!                   解析 → 日志 → 运行时 → `run_server`，三条入口共用）
 //! ```
 //!
-//! 旧路径别名只保留确实有公开入口的模块（`protocol::{path_proxy, proxy}` 与
-//! support / transport 的平铺导出）。`protocol::proxy` 现在**只**服务于这些对外
-//! 别名，crate 内部一律直接引用 `protocol::dispatch`。`protocol` 内部的 `auth` /
-//! `http_body` / `http_response` / `http_util` 条目均为 `pub(super)`，不做无意义别名。
-//! 新代码请使用分层路径（`rust_proxy::protocol::...`）。
+//! 历史上这里还平铺过 `protocol::{path_proxy, proxy}` 与 `support::*` /
+//! `transport::*` 的顶层别名，`protocol::proxy` 也是一个纯兼容门面。由于本 crate
+//! 未发布到 crates.io、无已知嵌入方，这些无消费者的兼容承诺已全部移除；
+//! `tests/source_lints.rs` 的公开面守卫会阻止顶层 `pub use` 别名回潮。
+//! crate 内部一律直接引用 `crate::protocol::...` 等分层路径。
 
 pub mod app;
-pub mod client;
 pub mod config;
-pub mod protocol;
 pub mod server;
-pub mod service;
 pub mod support;
 pub mod transport;
 
-// 兼容旧路径：只保留有公开入口的模块别名。
-pub use protocol::{path_proxy, proxy};
-pub use support::{buffer_pool, logging, net};
-pub use transport::{proxy_protocol, stream, tls, tls_client};
+pub(crate) mod client;
+pub(crate) mod protocol;
+pub(crate) mod service;

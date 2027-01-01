@@ -101,6 +101,22 @@ impl ConnContext {
         })
     }
 
+    /// 把连接上下文交给协议层（HTTP/TLS 入口共用，避免逐字段克隆散落多处）
+    pub(super) async fn dispatch_http<S>(&self, client: S, client_addr: SocketAddr)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        handle_client_with_addr(
+            client,
+            client_addr,
+            self.timeout,
+            self.buffer_pool.clone(),
+            self.auth.clone(),
+            Arc::clone(&self.path_proxy),
+        )
+        .await;
+    }
+
     /// 不做 PROXY 解析的直连处理（明文 TCP）
     pub(super) async fn handle_plain_tcp(&self, client: TcpStream) {
         handle_client(
@@ -127,15 +143,7 @@ pub(super) async fn process_http_client_pp(
         return; // 报文畸形，已记录日志
     };
 
-    handle_client_with_addr(
-        stream,
-        real_addr,
-        ctx.timeout,
-        ctx.buffer_pool.clone(),
-        ctx.auth.clone(),
-        Arc::clone(&ctx.path_proxy),
-    )
-    .await;
+    ctx.dispatch_http(stream, real_addr).await;
 }
 
 /// PROXY Protocol 启用时的 HTTPS 连接处理：解析真实地址 → TLS 握手 → 通用 HTTP 处理
@@ -192,15 +200,7 @@ async fn tls_handshake_and_dispatch<S>(
         }
     };
 
-    handle_client_with_addr(
-        tls_stream,
-        addr,
-        ctx.timeout,
-        ctx.buffer_pool.clone(),
-        ctx.auth.clone(),
-        Arc::clone(&ctx.path_proxy),
-    )
-    .await;
+    ctx.dispatch_http(tls_stream, addr).await;
 }
 
 #[cfg(test)]

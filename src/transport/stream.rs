@@ -26,17 +26,6 @@ impl<S> PrefixedStream<S> {
             inner,
         }
     }
-
-    /// 取出内部流（丢弃未消费的前缀）
-    pub fn into_inner(self) -> S {
-        self.inner
-    }
-
-    /// 是否仍存在未消费的前缀字节
-    #[inline]
-    pub fn has_pending_prefix(&self) -> bool {
-        self.prefix_pos < self.prefix.len()
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {

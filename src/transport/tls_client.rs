@@ -29,8 +29,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// - `insecure = true`：使用 `InsecureVerifier`，跳过主机名与证书链校验。
 pub fn build_client_config(insecure: bool) -> Result<Arc<ClientConfig>> {
     if insecure {
-        let provider = default_crypto_provider();
-        let config = ClientConfig::builder()
+        let provider = super::crypto_provider();
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .context("Failed to select default TLS protocol versions")?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier { provider }))
             .with_no_client_auth();
@@ -60,18 +62,12 @@ pub fn build_client_config(insecure: bool) -> Result<Arc<ClientConfig>> {
     }
 
     Ok(Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(super::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .context("Failed to select default TLS protocol versions")?
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ))
-}
-
-/// 返回进程默认密码学后端；未显式安装时用 rustls 的编译期默认（aws-lc-rs）
-fn default_crypto_provider() -> Arc<CryptoProvider> {
-    match CryptoProvider::get_default() {
-        Some(p) => p.clone(),
-        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-    }
 }
 
 /// 在已有流上完成客户端 TLS 握手

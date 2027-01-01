@@ -183,7 +183,7 @@ pub struct Args {
     /// 路径前缀直连模式的前缀（`None` 表示不启用该模式）
     ///
     /// 启用后 `/px/https://example.com/` 这类请求会由代理服务器直连上游并回传内容。
-    /// 前缀合法性在 `server` 层构造 [`crate::protocol::path_proxy::PathProxyConfig`] 时校验。
+    /// 前缀合法性在 `server` 层构造 `crate::protocol::path_proxy::PathProxyConfig` 时校验。
     pub path_proxy_prefix: Option<String>,
     /// 路径前缀直连模式是否跳过上游 TLS 证书校验
     pub path_proxy_insecure_tls: bool,
